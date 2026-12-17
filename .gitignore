@@ -1,1 +1,9 @@
 upload.sh
+
+*.jks
+*.keystore
+keystore.properties
+key.properties
+keystore_base64.txt
+credentials/
+*.keystore.properties
