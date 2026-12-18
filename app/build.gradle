@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace 'com.shan.tts'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.shan.tts"
         minSdk 24
-        targetSdk 35
-        versionCode 12
-        versionName "4.8"
+        targetSdk 36
+        versionCode 13
+        versionName "4.9"
 
         externalNativeBuild {
             cmake {
