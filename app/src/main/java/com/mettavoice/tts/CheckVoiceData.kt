@@ -1,4 +1,4 @@
-package com.shan.tts
+package com.mettavoice.tts
 
 import android.app.Activity
 import android.content.Intent
@@ -11,9 +11,9 @@ class CheckVoiceData : Activity() {
         super.onCreate(savedInstanceState)
 
         val resultIntent = Intent()
-
         val availableVoices = ArrayList<String>()
-        availableVoices.add("shn")
+        
+        availableVoices.add("mya-MMR")
 
         resultIntent.putStringArrayListExtra(
             TextToSpeech.Engine.EXTRA_AVAILABLE_VOICES,
