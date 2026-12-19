@@ -1,8 +1,8 @@
-name: Shan TTS Build
+name: Metta Voice TTS Verify APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "verify-apk" ]
 
 jobs:
   build:
@@ -33,15 +33,15 @@ jobs:
     - name: Upload AAB Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: Shan-TTS-Release-AAB
+        name: DO-NOT-USE-Stripped-AAB
         path: app/build/outputs/bundle/release/*.aab
 
     - name: Build Signed APK
-      run: ./gradlew :app:assembleRelease --no-daemon
+      run: ./gradlew :app:assembleRelease --no-daemon && ls -lh app/build/outputs/apk/release/*.apk
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: Shan-TTS-Release-APK
+        name: Metta-Voice-TTS-Verify-APK-Small
         path: app/build/outputs/apk/release/*.apk
 
