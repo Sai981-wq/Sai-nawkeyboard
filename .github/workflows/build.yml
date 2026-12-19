@@ -24,8 +24,8 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    - name: Build Signed AAB and APK
-      run: ./gradlew bundleRelease assembleRelease
+    - name: Build Signed AAB
+      run: ./gradlew :app:bundleRelease --no-daemon
 
     - name: Verify AAB Signature
       run: jarsigner -verify app/build/outputs/bundle/release/*.aab | grep "jar verified"
@@ -36,8 +36,12 @@ jobs:
         name: Shan-TTS-Release-AAB
         path: app/build/outputs/bundle/release/*.aab
 
+    - name: Build Signed APK
+      run: ./gradlew :app:assembleRelease --no-daemon
+
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
         name: Shan-TTS-Release-APK
         path: app/build/outputs/apk/release/*.apk
+
