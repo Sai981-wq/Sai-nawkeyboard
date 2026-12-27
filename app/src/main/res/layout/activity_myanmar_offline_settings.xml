@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switch_myanmar_offline_enabled"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="@string/offline_myanmar_title"
+            android:textSize="18sp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/offline_myanmar_description"
+            android:textSize="15sp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:autoLink="web"
+            android:importantForAccessibility="yes"
+            android:text="@string/offline_myanmar_model_notice"
+            android:textIsSelectable="true"
+            android:textSize="14sp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="@string/offline_myanmar_threads_label"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+        <RadioGroup
+            android:id="@+id/radio_myanmar_offline_threads"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <RadioButton
+                android:id="@+id/radio_myanmar_thread_1"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="1" />
+            <RadioButton
+                android:id="@+id/radio_myanmar_thread_2"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="2" />
+            <RadioButton
+                android:id="@+id/radio_myanmar_thread_3"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="3" />
+            <RadioButton
+                android:id="@+id/radio_myanmar_thread_4"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="4" />
+        </RadioGroup>
+        <Button
+            android:id="@+id/btn_import_myanmar_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="56dp"
+            android:text="@string/offline_myanmar_import_model" />
+        <Button
+            android:id="@+id/btn_test_myanmar_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="@string/offline_myanmar_test_model" />
+        <Button
+            android:id="@+id/btn_benchmark_myanmar_threads"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="@string/offline_myanmar_benchmark_threads" />
+        <Button
+            android:id="@+id/btn_remove_myanmar_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="@string/offline_myanmar_remove_model" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="@string/offline_myanmar_status_label"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+        <TextView
+            android:id="@+id/myanmar_offline_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:importantForAccessibility="yes"
+            android:accessibilityLiveRegion="polite"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
+            android:text="@string/offline_myanmar_off"
+            android:textSize="16sp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/offline_myanmar_last_run"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+        <TextView
+            android:id="@+id/myanmar_offline_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:importantForAccessibility="yes"
+            android:paddingTop="6dp"
+            android:text="@string/offline_myanmar_no_run"
+            android:textIsSelectable="true"
+            android:textSize="14sp" />
+        <TextView
+            android:id="@+id/myanmar_offline_thread_times"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:importantForAccessibility="yes"
+            android:paddingTop="12dp"
+            android:text="@string/offline_myanmar_thread_times"
+            android:textSize="14sp" />
+    </LinearLayout>
+</ScrollView>
