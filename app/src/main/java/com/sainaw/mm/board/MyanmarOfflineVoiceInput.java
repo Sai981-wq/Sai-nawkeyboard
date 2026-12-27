@@ -28,23 +28,26 @@ final class MyanmarOfflineVoiceInput {
     private static final int FRAME_SAMPLES = 320;
     private static final int FRAME_BYTES = FRAME_SAMPLES * BYTES_PER_SAMPLE;
     private static final int FRAME_DURATION_MS = 20;
-    private static final int CALIBRATION_FRAMES = 12;
-    private static final int PRE_ROLL_MS = 180;
+    private static final int CALIBRATION_FRAMES = 8;
+    private static final int PRE_ROLL_MS = 200;
     private static final int PRE_ROLL_FRAMES = PRE_ROLL_MS / FRAME_DURATION_MS;
-    private static final int START_CONFIRMATION_MS = 100;
+    private static final int START_CONFIRMATION_MS = 80;
     private static final int START_CONFIRMATION_FRAMES = START_CONFIRMATION_MS / FRAME_DURATION_MS;
-    private static final int TRAILING_SILENCE_MS = 550;
+    private static final int TRAILING_SILENCE_MS = 650;
     private static final int INITIAL_SILENCE_MS = 4000;
     private static final int MAX_DURATION_MS = 20000;
-    private static final int SILENCE_PAD_SAMPLES = RATE * 160 / 1000;
+    private static final int SILENCE_PAD_SAMPLES = RATE * 240 / 1000;
     private static final int MIN_VOICED_MS = 220;
-    private static final int NEAR_FIELD_RMS_FLOOR = 450;
-    private static final int MAX_NOISE_FLOOR = 600;
+    private static final int NEAR_FIELD_RMS_FLOOR = 400;
+    private static final double MIN_PEAK_RMS = 550.0;
+    private static final int MAX_NOISE_FLOOR = 500;
     private static final float HIGH_PASS_ALPHA = 0.95f;
-    private static final double MIN_SPEECH_BAND_RATIO = 0.20;
+    private static final float BAND_HP_ALPHA = 0.8946f;
+    private static final float BAND_LP_ALPHA = 0.5718f;
+    private static final double MIN_SPEECH_BAND_RATIO = 0.35;
     private static final String TAG = MyanmarOfflineRuntime.TAG;
 
-    private enum State { IDLE, SETTLING, PREPARING, RECORDING, PROCESSING, DESTROYED }
+    private enum State { IDLE, PREPARING, RECORDING, PROCESSING, DESTROYED }
 
     private static final class AudioCapture {
         final float[] samples;
@@ -151,7 +154,7 @@ final class MyanmarOfflineVoiceInput {
             stopRecording();
             return;
         }
-        if (state == State.SETTLING || state == State.PREPARING) {
+        if (state == State.PREPARING) {
             cancel("Canceled");
             return;
         }
@@ -179,19 +182,16 @@ final class MyanmarOfflineVoiceInput {
         final long sessionStart = SystemClock.elapsedRealtime();
         final int threads = service.getMyanmarOfflineThreadCount();
         final int settleMs = service.prepareShanVoiceCapture();
+        final long settleReadyAt = sessionStart + Math.max(0, settleMs);
         recording = false;
-        state = State.SETTLING;
+        state = State.PREPARING;
         service.announceMyanmarOfflineStatus("Offline Myanmar ON");
+        if (!runtime.isLoaded()) service.announceMyanmarOfflineStatus("Preparing model...");
         Log.i(TAG, "stage=voice_start token=" + token + " threads=" + threads + " settle_ms=" + settleMs);
-        main.postDelayed(() -> {
-            if (!isCurrent(token) || state != State.SETTLING) return;
-            if (!runtime.isLoaded()) service.announceMyanmarOfflineStatus("Preparing model...");
-            state = State.PREPARING;
-            inferenceWorker.execute(() -> prepareModel(token, threads, sessionStart));
-        }, Math.max(0, settleMs));
+        inferenceWorker.execute(() -> prepareModel(token, threads, sessionStart, settleReadyAt));
     }
 
-    private void prepareModel(int token, int threads, long sessionStart) {
+    private void prepareModel(int token, int threads, long sessionStart, long settleReadyAt) {
         long loadStart = SystemClock.elapsedRealtime();
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
@@ -199,14 +199,17 @@ final class MyanmarOfflineVoiceInput {
             Log.i(TAG, "stage=ready_for_capture token=" + token + " load_ms=" + loadMs);
             main.post(() -> {
                 if (!isCurrent(token) || state != State.PREPARING) return;
-                int settleMs = service.prepareShanVoiceCapture();
+                long remainingSettle = Math.max(0L, settleReadyAt - SystemClock.elapsedRealtime());
+                if (loadMs > 1000L) {
+                    remainingSettle = Math.max(remainingSettle, service.prepareShanVoiceCapture());
+                }
                 main.postDelayed(() -> {
                     if (!isCurrent(token) || state != State.PREPARING) return;
                     bells.start(() -> {
                         if (!isCurrent(token) || state != State.PREPARING) return;
                         startRecording(token, threads, sessionStart, loadMs);
                     });
-                }, Math.max(0, settleMs));
+                }, remainingSettle);
             });
         } catch (MyanmarOfflineRuntime.ModelException e) {
             long loadMs = SystemClock.elapsedRealtime() - loadStart;
@@ -240,6 +243,7 @@ final class MyanmarOfflineVoiceInput {
         AudioEffects effects = null;
         ByteArrayOutputStream pcm = new ByteArrayOutputStream(RATE * BYTES_PER_SAMPLE * 5);
         byte[][] preRoll = new byte[PRE_ROLL_FRAMES][FRAME_BYTES];
+        int[] preRollLengths = new int[PRE_ROLL_FRAMES];
         int preRollNext = 0;
         int preRollCount = 0;
         long recordStart = SystemClock.elapsedRealtime();
@@ -254,6 +258,9 @@ final class MyanmarOfflineVoiceInput {
         int peak = 0;
         float previousInput = 0.0f;
         float previousOutput = 0.0f;
+        float bandHpPrevIn = 0.0f;
+        float bandHpPrevOut = 0.0f;
+        float bandLpPrevOut = 0.0f;
         double peakRms = 0.0;
         String readError = null;
         int audioSource = -1;
@@ -279,6 +286,8 @@ final class MyanmarOfflineVoiceInput {
                     recorder = local;
                     if (isCurrent(token) && recording) {
                         local.startRecording();
+                        recordStart = SystemClock.elapsedRealtime();
+                        lastVoice = recordStart;
                         Log.i(TAG, "stage=audio_recording token=" + token);
                         byte[] frame = new byte[FRAME_BYTES];
                         while (isCurrent(token) && recording) {
@@ -290,8 +299,9 @@ final class MyanmarOfflineVoiceInput {
                                 break;
                             }
                             int usable = read - (read % BYTES_PER_SAMPLE);
-                            if (usable < FRAME_BYTES) Arrays.fill(frame, usable, FRAME_BYTES, (byte) 0);
+                            if (usable == 0) continue;
                             double frameSquares = 0.0;
+                            double bandSquares = 0.0;
                             int frameSamples = usable / BYTES_PER_SAMPLE;
                             for (int i = 0; i < usable; i += BYTES_PER_SAMPLE) {
                                 int raw = (short) ((frame[i] & 0xff) | (frame[i + 1] << 8));
@@ -301,17 +311,24 @@ final class MyanmarOfflineVoiceInput {
                                 int clean = Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(filtered)));
                                 frame[i] = (byte) (clean & 0xff);
                                 frame[i + 1] = (byte) ((clean >> 8) & 0xff);
+                                float hp = BAND_HP_ALPHA * (bandHpPrevOut + clean - bandHpPrevIn);
+                                bandHpPrevIn = clean;
+                                bandHpPrevOut = hp;
+                                float bp = bandLpPrevOut + BAND_LP_ALPHA * (hp - bandLpPrevOut);
+                                bandLpPrevOut = bp;
+                                bandSquares += (double) bp * bp;
                                 frameSquares += (double) clean * clean;
                                 sumSquares += (double) clean * clean;
                                 sampleCountTotal++;
                                 peak = Math.max(peak, Math.abs(clean));
                             }
-                            double frameRms = frameSamples == 0 ? 0.0 : Math.sqrt(frameSquares / frameSamples);
+                            double frameRms = Math.sqrt(frameSquares / frameSamples);
+                            double speechBandRatio = frameSquares <= 0.0 ? 0.0 : bandSquares / frameSquares;
                             peakRms = Math.max(peakRms, frameRms);
-                            double speechBandRatio = speechBandEnergyRatio(frame, usable);
                             long frameEndMs = SystemClock.elapsedRealtime();
                             if (!speechDetected) {
-                                System.arraycopy(frame, 0, preRoll[preRollNext], 0, FRAME_BYTES);
+                                System.arraycopy(frame, 0, preRoll[preRollNext], 0, usable);
+                                preRollLengths[preRollNext] = usable;
                                 preRollNext = (preRollNext + 1) % PRE_ROLL_FRAMES;
                                 if (preRollCount < PRE_ROLL_FRAMES) preRollCount++;
                                 if (calibrationCount < CALIBRATION_FRAMES) {
@@ -332,7 +349,7 @@ final class MyanmarOfflineVoiceInput {
                                             int oldest = (preRollNext - preRollCount + PRE_ROLL_FRAMES) % PRE_ROLL_FRAMES;
                                             for (int i = 0; i < preRollCount; i++) {
                                                 int index = (oldest + i) % PRE_ROLL_FRAMES;
-                                                pcm.write(preRoll[index], 0, FRAME_BYTES);
+                                                pcm.write(preRoll[index], 0, preRollLengths[index]);
                                             }
                                         }
                                     } else {
@@ -391,14 +408,16 @@ final class MyanmarOfflineVoiceInput {
         double rawRms = capturedSamples == 0 ? 0.0 : Math.sqrt(capturedSquares / capturedSamples);
         double finalStartThreshold = startThreshold(noiseFloor);
         double finalHoldThreshold = holdThreshold(noiseFloor);
+        double trimThreshold = Math.max(160.0, finalHoldThreshold * 0.65);
         AudioCapture trimmed = trimAudio(raw, rawSeconds, rawRms, capturedPeak, noiseFloor,
-                finalHoldThreshold, peakRms);
+                finalHoldThreshold, trimThreshold, peakRms);
         String sourceName = audioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION
                 ? "VOICE_RECOGNITION" : audioSource == MediaRecorder.AudioSource.MIC ? "MIC" : "unavailable";
         Log.i(TAG, "stage=audio_diagnostics audioSource=" + sourceName
                 + " nsState=" + noiseSuppressorState + " aecState=" + echoCancelerState
                 + " agcState=" + automaticGainControlState + " noiseFloor=" + noiseFloor
                 + " startThreshold=" + finalStartThreshold + " holdThreshold=" + finalHoldThreshold
+                + " trimThreshold=" + trimThreshold
                 + " peakRms=" + trimmed.peakRms + " voicedMs=" + trimmed.voicedMs
                 + " averageVoicedRms=" + trimmed.averageVoicedRms
                 + " rawSec=" + rawSeconds + " trimmedSec=" + trimmed.trimmedSeconds
@@ -429,8 +448,8 @@ final class MyanmarOfflineVoiceInput {
     private static double calibrateNoiseFloor(double[] rmsValues) {
         double[] sorted = rmsValues.clone();
         Arrays.sort(sorted);
-        double median = (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2.0;
-        return clampNoiseFloor(median);
+        int index = Math.max(0, sorted.length / 4);
+        return clampNoiseFloor(sorted[index]);
     }
 
     private static double adaptNoiseFloor(double noiseFloor, double frameRms) {
@@ -444,45 +463,16 @@ final class MyanmarOfflineVoiceInput {
     }
 
     private static double startThreshold(double noiseFloor) {
-        return Math.max(450.0, Math.min(2000.0, noiseFloor * 3.0));
+        return Math.max(450.0, Math.min(1800.0, noiseFloor * 3.0));
     }
 
     private static double holdThreshold(double noiseFloor) {
-        return Math.max(300.0, Math.min(1400.0, noiseFloor * 2.2));
-    }
-
-    private static double speechBandEnergyRatio(byte[] frame, int usableBytes) {
-        int samples = usableBytes / BYTES_PER_SAMPLE;
-        if (samples == 0) return 0.0;
-        double totalSquares = 0.0;
-        for (int i = 0; i < samples; i++) {
-            int offset = i * BYTES_PER_SAMPLE;
-            int value = (short) ((frame[offset] & 0xff) | (frame[offset + 1] << 8));
-            totalSquares += (double) value * value;
-        }
-        if (totalSquares == 0.0) return 0.0;
-        double bandMeanSquare = 0.0;
-        double normalization = (double) samples * samples;
-        for (int bin = 6; bin <= 68; bin += 2) {
-            double coefficient = 2.0 * Math.cos(2.0 * Math.PI * bin / FRAME_SAMPLES);
-            double previous = 0.0;
-            double previousPrevious = 0.0;
-            for (int i = 0; i < samples; i++) {
-                int offset = i * BYTES_PER_SAMPLE;
-                int value = (short) ((frame[offset] & 0xff) | (frame[offset + 1] << 8));
-                double current = value + coefficient * previous - previousPrevious;
-                previousPrevious = previous;
-                previous = current;
-            }
-            double power = previous * previous + previousPrevious * previousPrevious
-                    - coefficient * previous * previousPrevious;
-            if (power > 0.0) bandMeanSquare += 2.0 * power / normalization;
-        }
-        return bandMeanSquare / (totalSquares / samples);
+        return Math.max(240.0, Math.min(1150.0, noiseFloor * 2.0));
     }
 
     private AudioCapture trimAudio(byte[] raw, double rawSeconds, double rawRms, int peak,
-                                   double noiseFloor, double trimThreshold, double peakRms) {
+                                   double noiseFloor, double voicedThreshold, double trimThreshold,
+                                   double peakRms) {
         int totalSamples = raw.length / BYTES_PER_SAMPLE;
         int frameCount = (totalSamples + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
         int firstActiveFrame = -1;
@@ -504,6 +494,8 @@ final class MyanmarOfflineVoiceInput {
             if (frameRms >= trimThreshold) {
                 if (firstActiveFrame < 0) firstActiveFrame = frameIndex;
                 lastActiveFrame = frameIndex;
+            }
+            if (frameRms >= voicedThreshold) {
                 voicedMs += FRAME_DURATION_MS;
                 voicedSquares += squares;
                 voicedSampleCount += count;
@@ -519,7 +511,9 @@ final class MyanmarOfflineVoiceInput {
         int afterLastSample = Math.min(totalSamples, (lastActiveFrame + 1) * FRAME_SAMPLES + SILENCE_PAD_SAMPLES);
         int count = Math.max(0, afterLastSample - firstSample);
         double trimmedSeconds = count / (double) RATE;
-        boolean droppedTooQuiet = voicedMs < MIN_VOICED_MS || averageVoicedRms < NEAR_FIELD_RMS_FLOOR;
+        boolean droppedTooQuiet = voicedMs < MIN_VOICED_MS
+                || averageVoicedRms < NEAR_FIELD_RMS_FLOOR
+                || peakRms < MIN_PEAK_RMS;
         if (droppedTooQuiet || count == 0) {
             return new AudioCapture(new float[0], rawSeconds, rawRms, peak, noiseFloor, trimmedSeconds,
                     voicedMs, averageVoicedRms, peakRms, true);
@@ -709,7 +703,10 @@ final class MyanmarOfflineVoiceInput {
 
     private static String safeMessage(Throwable error) {
         String message = error == null ? null : error.getMessage();
-        if (message == null || message.trim().isEmpty()) return error == null ? "Unknown error" : error.getClass().getSimpleName();
+        if (message == null || message.trim().isEmpty()) {
+            return error == null ? "Unknown error" : error.getClass().getSimpleName();
+        }
         return message.replace('\n', ' ').replace('\r', ' ').trim();
     }
 }
+
