@@ -29,6 +29,15 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
     private final View hostView;
     private final ExecutorService hapticExecutor = Executors.newSingleThreadExecutor();
 
+    private int keyInsetLeftPx;
+    private int keyInsetTopPx;
+    private int keyInsetRightPx;
+    private int keyInsetBottomPx;
+    private final int topTolerancePx;
+    private final int sideTolerancePx;
+    private final int bottomTolerancePx;
+    private final int gapTolerancePx;
+
     private SaiNawLayoutManager layoutManager;
     private Keyboard currentKeyboard;
     private int currentLanguageId = 0;
@@ -67,13 +76,43 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
         this.listener = listener;
         this.phoneticManager = manager;
         this.emojiManager = emojiManager;
-        this.vibrator = (Vibrator) view.getContext().getSystemService(Context.VIBRATOR_SERVICE);
+        Context ctx = view.getContext();
+        this.vibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
         this.hasVibrator = (this.vibrator != null && this.vibrator.hasVibrator());
-        this.accessibilityManager = (AccessibilityManager) view.getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+        this.accessibilityManager = (AccessibilityManager) ctx.getSystemService(Context.ACCESSIBILITY_SERVICE);
+
+        this.keyInsetLeftPx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.DEFAULT_KEY_INSET_LEFT_DP);
+        this.keyInsetTopPx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.DEFAULT_KEY_INSET_TOP_DP);
+        this.keyInsetRightPx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.DEFAULT_KEY_INSET_RIGHT_DP);
+        this.keyInsetBottomPx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.DEFAULT_KEY_INSET_BOTTOM_DP);
+        this.topTolerancePx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.TOUCH_TOP_TOLERANCE_DP);
+        this.sideTolerancePx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.TOUCH_SIDE_TOLERANCE_DP);
+        this.bottomTolerancePx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.TOUCH_BOTTOM_TOLERANCE_DP);
+        this.gapTolerancePx = SaiNawLayoutManager.dpToPx(ctx, SaiNawLayoutManager.TOUCH_GAP_TOLERANCE_DP);
     }
 
     public void setLayoutManager(SaiNawLayoutManager layoutManager) {
         this.layoutManager = layoutManager;
+    }
+
+    public void setKeyVisualInsetsPx(int leftPx, int topPx, int rightPx, int bottomPx) {
+        int safeLeft = Math.max(0, leftPx);
+        int safeTop = Math.max(0, topPx);
+        int safeRight = Math.max(0, rightPx);
+        int safeBottom = Math.max(0, bottomPx);
+        if (this.keyInsetLeftPx == safeLeft && this.keyInsetTopPx == safeTop
+                && this.keyInsetRightPx == safeRight && this.keyInsetBottomPx == safeBottom) {
+            return;
+        }
+        this.keyInsetLeftPx = safeLeft;
+        this.keyInsetTopPx = safeTop;
+        this.keyInsetRightPx = safeRight;
+        this.keyInsetBottomPx = safeBottom;
+        pendingInvalidate = true;
+        if (!isHoverActive) {
+            hostView.removeCallbacks(invalidateTreeTask);
+            hostView.post(invalidateTreeTask);
+        }
     }
 
     public void loadHapticSettings(SharedPreferences prefs) {
@@ -215,28 +254,11 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
     }
 
     private int getNearestKeyIndexFallback(int x, int y) {
-        List<Keyboard.Key> keys = currentKeyboard.getKeys();
-        if (keys == null || keys.isEmpty() || y < -12) return INVALID_ID;
-
-        int bestKeyIndex = INVALID_ID;
-        int minDistance = Integer.MAX_VALUE;
-
-        for (int i = 0; i < keys.size(); i++) {
-            Keyboard.Key key = keys.get(i);
-            if (key == null || key.codes == null || key.codes.length == 0 || key.codes[0] == -100) continue;
-
-            tempRect.set(key.x, key.y, key.x + key.width, key.y + key.height);
-            if (tempRect.contains(x, y)) return i;
-
-            int dx = (x < key.x) ? (key.x - x) : (x > key.x + key.width ? x - (key.x + key.width) : 0);
-            int dy = (y < key.y) ? (key.y - y) : (y > key.y + key.height ? y - (key.y + key.height) : 0);
-            int dist = (dx * dx) + (dy * dy);
-            if (dist < minDistance) {
-                minDistance = dist;
-                bestKeyIndex = i;
-            }
-        }
-        return bestKeyIndex;
+        if (currentKeyboard == null) return INVALID_ID;
+        int idx = SaiNawLayoutManager.findNearestKeyBounded(
+                currentKeyboard.getKeys(), x, y,
+                topTolerancePx, sideTolerancePx, bottomTolerancePx, gapTolerancePx);
+        return idx >= 0 ? idx : INVALID_ID;
     }
 
     @Override
@@ -246,7 +268,7 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
         if (keys == null) return;
         for (int i = 0; i < keys.size(); i++) {
             Keyboard.Key key = keys.get(i);
-            if (key != null && key.codes != null && key.codes.length > 0 && key.codes[0] != -100) {
+            if (SaiNawLayoutManager.isValidKey(key)) {
                 virtualViewIds.add(i);
             }
         }
@@ -268,7 +290,7 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
             return;
         }
         Keyboard.Key key = keys.get(virtualViewId);
-        if (key == null || key.codes == null || key.codes.length == 0) {
+        if (!SaiNawLayoutManager.isValidKey(key)) {
             node.setContentDescription("");
             tempRect.set(0, 0, 1, 1);
             node.setBoundsInParent(tempRect);
@@ -292,10 +314,24 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
         node.addAction(AccessibilityNodeInfoCompat.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
         node.setMovementGranularities(AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_CHARACTER | AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_WORD);
 
-        int left = key.x + hostView.getPaddingLeft();
-        int top = key.y + hostView.getPaddingTop();
-        int right = left + key.width;
-        int bottom = top + key.height;
+        int rawLeft = key.x + hostView.getPaddingLeft();
+        int rawTop = key.y + hostView.getPaddingTop();
+        int rawRight = rawLeft + key.width;
+        int rawBottom = rawTop + key.height;
+
+        int left = rawLeft + keyInsetLeftPx;
+        int top = rawTop + keyInsetTopPx;
+        int right = rawRight - keyInsetRightPx;
+        int bottom = rawBottom - keyInsetBottomPx;
+
+        if (right <= left) {
+            left = rawLeft;
+            right = rawRight;
+        }
+        if (bottom <= top) {
+            top = rawTop;
+            bottom = rawBottom;
+        }
 
         if (right <= left || bottom <= top) {
             tempRect.set(0, 0, 1, 1);

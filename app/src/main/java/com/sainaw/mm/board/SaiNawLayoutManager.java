@@ -16,6 +16,18 @@ public class SaiNawLayoutManager {
     private static final String PREFS_NAME = "KeyboardPrefs";
     private static final String KEY_LAST_LANGUAGE_ID = "last_language_id";
 
+    // Default painted key-fill insets derived from SaiNawKeyboardView audit; override via
+    // SaiNawAccessibilityHelper.setKeyVisualInsetsPx(...) if the exact runtime insets differ.
+    static final float DEFAULT_KEY_INSET_LEFT_DP = 1.5f;
+    static final float DEFAULT_KEY_INSET_TOP_DP = 2.5f;
+    static final float DEFAULT_KEY_INSET_RIGHT_DP = 1.5f;
+    static final float DEFAULT_KEY_INSET_BOTTOM_DP = 2.5f;
+
+    static final float TOUCH_GAP_TOLERANCE_DP = 4.0f;
+    static final float TOUCH_TOP_TOLERANCE_DP = 2.0f;
+    static final float TOUCH_SIDE_TOLERANCE_DP = 2.0f;
+    static final float TOUCH_BOTTOM_TOLERANCE_DP = 0.0f;
+
     private final Context context;
     private final SaiNawKeyboardService service;
 
@@ -46,6 +58,65 @@ public class SaiNawLayoutManager {
     public SaiNawLayoutManager(SaiNawKeyboardService service) {
         this.service = service;
         this.context = service;
+    }
+
+    static int dpToPx(Context context, float dp) {
+        if (dp <= 0f) return 0;
+        if (context == null || context.getResources() == null) {
+            return Math.max(0, Math.round(dp));
+        }
+        float density = context.getResources().getDisplayMetrics().density;
+        if (density <= 0f) density = 1f;
+        return Math.max(0, Math.round(dp * density));
+    }
+
+    static boolean isValidKey(Keyboard.Key k) {
+        return k != null && k.codes != null && k.codes.length > 0 && k.codes[0] != -100;
+    }
+
+    static int findNearestKeyBounded(List<Keyboard.Key> keys, int x, int y,
+                                     int topTolPx, int sideTolPx, int bottomTolPx, int gapTolPx) {
+        if (keys == null || keys.isEmpty()) return -1;
+
+        int minLeft = Integer.MAX_VALUE;
+        int minTop = Integer.MAX_VALUE;
+        int maxRight = Integer.MIN_VALUE;
+        int maxBottom = Integer.MIN_VALUE;
+        boolean hasValidKeys = false;
+
+        for (int i = 0; i < keys.size(); i++) {
+            Keyboard.Key k = keys.get(i);
+            if (!isValidKey(k)) continue;
+            hasValidKeys = true;
+            if (k.x < minLeft) minLeft = k.x;
+            if (k.y < minTop) minTop = k.y;
+            int r = k.x + k.width;
+            int b = k.y + k.height;
+            if (r > maxRight) maxRight = r;
+            if (b > maxBottom) maxBottom = b;
+        }
+
+        if (!hasValidKeys) return -1;
+        if (x < minLeft - sideTolPx || x >= maxRight + sideTolPx
+                || y < minTop - topTolPx || y >= maxBottom + bottomTolPx) {
+            return -1;
+        }
+
+        int gapTolSq = gapTolPx * gapTolPx;
+        int bestIdx = -1;
+        int minDist = Integer.MAX_VALUE;
+
+        for (int i = 0; i < keys.size(); i++) {
+            Keyboard.Key k = keys.get(i);
+            if (!isValidKey(k)) continue;
+            if (KeyGrid.contains(k, x, y)) return i;
+            int dist = KeyGrid.distSq(k, x, y);
+            if (dist <= gapTolSq && dist < minDist) {
+                minDist = dist;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
     }
 
     private SharedPreferences getSafePrefs() {
@@ -222,7 +293,13 @@ public class SaiNawLayoutManager {
     private KeyGrid getOrBuildGrid(Keyboard keyboard) {
         KeyGrid grid = gridCache.get(keyboard);
         if (grid == null) {
-            grid = new KeyGrid(keyboard);
+            grid = new KeyGrid(
+                    keyboard,
+                    dpToPx(context, TOUCH_TOP_TOLERANCE_DP),
+                    dpToPx(context, TOUCH_SIDE_TOLERANCE_DP),
+                    dpToPx(context, TOUCH_BOTTOM_TOLERANCE_DP),
+                    dpToPx(context, TOUCH_GAP_TOLERANCE_DP)
+            );
             gridCache.put(keyboard, grid);
         }
         return grid;
@@ -299,23 +376,41 @@ public class SaiNawLayoutManager {
     }
 
     /**
-     * Compact 48x24 spatial grid (~2.3 KB per keyboard) for O(1) zero-allocation hit testing.
+     * Compact 48x24 spatial grid (~2.3 KB per keyboard) for bounded O(1) hit testing.
      */
     private static final class KeyGrid {
         private static final int COLS = 48;
         private static final int ROWS = 24;
-        private static final int[] NEIGHBOR_DC = {-1, 1, 0, 0};
-        private static final int[] NEIGHBOR_DR = {0, 0, -1, 1};
 
         private final List<Keyboard.Key> keys;
         private final int width;
         private final int height;
+        private final int minLeft;
+        private final int minTop;
+        private final int maxRight;
+        private final int maxBottom;
+        private final boolean hasValidKeys;
+        private final int topTolPx;
+        private final int sideTolPx;
+        private final int bottomTolPx;
+        private final int gapTolSq;
         private final short[] cells;
 
-        KeyGrid(Keyboard keyboard) {
+        KeyGrid(Keyboard keyboard, int topTolPx, int sideTolPx, int bottomTolPx, int gapTolPx) {
             this.keys = keyboard.getKeys();
+            this.topTolPx = topTolPx;
+            this.sideTolPx = sideTolPx;
+            this.bottomTolPx = bottomTolPx;
+            this.gapTolSq = gapTolPx * gapTolPx;
+
             int maxW = keyboard.getMinWidth();
             int maxH = keyboard.getHeight();
+            int minL = Integer.MAX_VALUE;
+            int minT = Integer.MAX_VALUE;
+            int maxR = Integer.MIN_VALUE;
+            int maxB = Integer.MIN_VALUE;
+            boolean foundValid = false;
+
             if (keys != null) {
                 for (int i = 0; i < keys.size(); i++) {
                     Keyboard.Key k = keys.get(i);
@@ -324,37 +419,55 @@ public class SaiNawLayoutManager {
                         int b = k.y + k.height;
                         if (r > maxW) maxW = r;
                         if (b > maxH) maxH = b;
+                        if (isValidKey(k)) {
+                            foundValid = true;
+                            if (k.x < minL) minL = k.x;
+                            if (k.y < minT) minT = k.y;
+                            if (r > maxR) maxR = r;
+                            if (b > maxB) maxB = b;
+                        }
                     }
                 }
             }
+
             this.width = Math.max(1, maxW);
             this.height = Math.max(1, maxH);
+            this.hasValidKeys = foundValid;
+            this.minLeft = foundValid ? minL : 0;
+            this.minTop = foundValid ? minT : 0;
+            this.maxRight = foundValid ? maxR : 0;
+            this.maxBottom = foundValid ? maxB : 0;
             this.cells = new short[COLS * ROWS];
 
-            if (keys == null || keys.isEmpty()) {
+            if (!foundValid || keys == null || keys.isEmpty()) {
                 for (int i = 0; i < cells.length; i++) cells[i] = -1;
                 return;
             }
+
+            int cellW = Math.max(1, (int) Math.ceil(width / (double) COLS));
+            int cellH = Math.max(1, (int) Math.ceil(height / (double) ROWS));
+            int maxCellDist = gapTolPx + (int) Math.ceil(Math.hypot(cellW / 2.0, cellH / 2.0));
+            int maxCellDistSq = maxCellDist * maxCellDist;
 
             for (int r = 0; r < ROWS; r++) {
                 int cy = ((r * 2 + 1) * height) / (ROWS * 2);
                 int rowOffset = r * COLS;
                 for (int c = 0; c < COLS; c++) {
                     int cx = ((c * 2 + 1) * width) / (COLS * 2);
-                    cells[rowOffset + c] = (short) findNearestLinear(cx, cy);
+                    cells[rowOffset + c] = (short) findNearestLinear(cx, cy, maxCellDistSq);
                 }
             }
         }
 
-        private int findNearestLinear(int x, int y) {
+        private int findNearestLinear(int x, int y, int maxDistSq) {
             int bestIdx = -1;
             int minDist = Integer.MAX_VALUE;
             for (int i = 0; i < keys.size(); i++) {
                 Keyboard.Key k = keys.get(i);
-                if (k == null || k.codes == null || k.codes.length == 0 || k.codes[0] == -100) continue;
+                if (!isValidKey(k)) continue;
                 if (contains(k, x, y)) return i;
                 int d = distSq(k, x, y);
-                if (d < minDist) {
+                if (d <= maxDistSq && d < minDist) {
                     minDist = d;
                     bestIdx = i;
                 }
@@ -363,50 +476,66 @@ public class SaiNawLayoutManager {
         }
 
         int findKeyIndex(int x, int y) {
-            if (y < -12 || keys == null || keys.isEmpty()) return -1;
+            if (!hasValidKeys || keys == null || keys.isEmpty()) return -1;
+            if (x < minLeft - sideTolPx || x >= maxRight + sideTolPx
+                    || y < minTop - topTolPx || y >= maxBottom + bottomTolPx) {
+                return -1;
+            }
 
             int clampedX = x < 0 ? 0 : (x >= width ? width - 1 : x);
             int clampedY = y < 0 ? 0 : (y >= height ? height - 1 : y);
 
             int col = (clampedX * COLS) / width;
             int row = (clampedY * ROWS) / height;
+            if (col < 0) col = 0;
+            else if (col >= COLS) col = COLS - 1;
+            if (row < 0) row = 0;
+            else if (row >= ROWS) row = ROWS - 1;
 
             int primaryIdx = cells[row * COLS + col];
+            int bestIdx = -1;
+            int bestDist = Integer.MAX_VALUE;
+
             if (primaryIdx >= 0 && primaryIdx < keys.size()) {
                 Keyboard.Key primaryKey = keys.get(primaryIdx);
-                if (contains(primaryKey, x, y)) {
-                    return primaryIdx;
+                if (isValidKey(primaryKey)) {
+                    if (contains(primaryKey, x, y)) return primaryIdx;
+                    int d = distSq(primaryKey, x, y);
+                    if (d <= gapTolSq) {
+                        bestDist = d;
+                        bestIdx = primaryIdx;
+                    }
                 }
             }
 
-            int bestIdx = primaryIdx;
-            int bestDist = (primaryIdx >= 0 && primaryIdx < keys.size())
-                    ? distSq(keys.get(primaryIdx), x, y) : Integer.MAX_VALUE;
-
-            for (int d = 0; d < 4; d++) {
-                int nc = col + NEIGHBOR_DC[d];
-                int nr = row + NEIGHBOR_DR[d];
-                if (nc >= 0 && nc < COLS && nr >= 0 && nr < ROWS) {
-                    int candidate = cells[nr * COLS + nc];
-                    if (candidate >= 0 && candidate != primaryIdx && candidate < keys.size()) {
-                        Keyboard.Key k = keys.get(candidate);
-                        if (contains(k, x, y)) return candidate;
-                        int dist = distSq(k, x, y);
-                        if (dist < bestDist) {
-                            bestDist = dist;
-                            bestIdx = candidate;
-                        }
+            for (int dr = -1; dr <= 1; dr++) {
+                int nr = row + dr;
+                if (nr < 0 || nr >= ROWS) continue;
+                int rowOffset = nr * COLS;
+                for (int dc = -1; dc <= 1; dc++) {
+                    if (dr == 0 && dc == 0) continue;
+                    int nc = col + dc;
+                    if (nc < 0 || nc >= COLS) continue;
+                    int candidate = cells[rowOffset + nc];
+                    if (candidate < 0 || candidate == primaryIdx || candidate >= keys.size()) continue;
+                    Keyboard.Key k = keys.get(candidate);
+                    if (!isValidKey(k)) continue;
+                    if (contains(k, x, y)) return candidate;
+                    int dist = distSq(k, x, y);
+                    if (dist <= gapTolSq && dist < bestDist) {
+                        bestDist = dist;
+                        bestIdx = candidate;
                     }
                 }
             }
             return bestIdx;
         }
 
-        private static boolean contains(Keyboard.Key k, int x, int y) {
+        static boolean contains(Keyboard.Key k, int x, int y) {
             return x >= k.x && x < (k.x + k.width) && y >= k.y && y < (k.y + k.height);
         }
 
-        private static int distSq(Keyboard.Key k, int x, int y) {
+        static int distSq(Keyboard.Key k, int x, int y) {
             int dx = 0;
             int dy = 0;
             if (x < k.x) dx = k.x - x;

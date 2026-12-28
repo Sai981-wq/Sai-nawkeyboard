@@ -38,8 +38,11 @@ import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -244,7 +247,52 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
 
         keyboardView.setOnHoverListener((v, event) -> handleKeyboardHover(event));
 
+        applyNavigationBarInsets(layout);
         return layout;
+    }
+
+    private void applyNavigationBarInsets(final View rootView) {
+        if (rootView == null) return;
+
+        final int baseLeft = rootView.getPaddingLeft();
+        final int baseTop = rootView.getPaddingTop();
+        final int baseRight = rootView.getPaddingRight();
+        final int baseBottom = rootView.getPaddingBottom();
+        final float density = rootView.getResources().getDisplayMetrics().density;
+        final int navClearancePx = Math.round(8f * (density > 0f ? density : 1f));
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
+            Insets navInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
+
+            int targetBottom = (navInsets.bottom > 0)
+                    ? Math.max(baseBottom, navInsets.bottom + navClearancePx)
+                    : baseBottom;
+            int targetLeft = baseLeft + navInsets.left;
+            int targetRight = baseRight + navInsets.right;
+
+            if (v.getPaddingLeft() != targetLeft
+                    || v.getPaddingTop() != baseTop
+                    || v.getPaddingRight() != targetRight
+                    || v.getPaddingBottom() != targetBottom) {
+                v.setPadding(targetLeft, baseTop, targetRight, targetBottom);
+            }
+            return windowInsets;
+        });
+
+        if (rootView.isAttachedToWindow()) {
+            ViewCompat.requestApplyInsets(rootView);
+        } else {
+            rootView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(@NonNull View v) {
+                    v.removeOnAttachStateChangeListener(this);
+                    ViewCompat.requestApplyInsets(v);
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(@NonNull View v) { }
+            });
+        }
     }
 
     @Override

@@ -28,7 +28,7 @@
         android:paddingLeft="3dp"
         android:paddingRight="3dp"
         android:paddingTop="4dp"
-        android:paddingBottom="6dp"
+        android:paddingBottom="14dp"
         android:popupLayout="@null"
         android:shadowRadius="0.0" />
 

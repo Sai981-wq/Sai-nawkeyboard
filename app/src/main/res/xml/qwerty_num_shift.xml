@@ -2,7 +2,7 @@
 <Keyboard xmlns:android="http://schemas.android.com/apk/res/android"
     android:keyWidth="9.1%p"
     android:keyHeight="46.0dip"
-    android:horizontalGap="1.0%p"
+    android:horizontalGap="0.8%p"
     android:verticalGap="1.4%p">
     <Row>
         <Key android:keyWidth="8.1%p" android:codes="49" android:keyEdgeFlags="left" android:keyLabel="1" />
