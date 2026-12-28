@@ -40,7 +40,6 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.core.content.ContextCompat;
-import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
@@ -262,7 +261,8 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         final int navClearancePx = Math.round(8f * (density > 0f ? density : 1f));
 
         ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
-            Insets navInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
+            androidx.core.graphics.Insets navInsets =
+                    windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
 
             int targetBottom = (navInsets.bottom > 0)
                     ? Math.max(baseBottom, navInsets.bottom + navClearancePx)
