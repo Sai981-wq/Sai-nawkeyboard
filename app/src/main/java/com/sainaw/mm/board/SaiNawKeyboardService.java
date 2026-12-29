@@ -58,9 +58,6 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
     private static final long VOICE_COMPLETE_SILENCE_MS = 1_800L;
     private static final long VOICE_POSSIBLY_COMPLETE_SILENCE_MS = 1_500L;
     private static final long SMART_ECHO_DELAY_MS = 65L;
-    private static final long VOICE_ECHO_DELAY_MS = 300L;
-    private static final long VOICE_ECHO_RETRY_DELAY_MS = 150L;
-    private static final int VOICE_ECHO_MAX_RETRIES = 4;
 
     private SaiNawFeedbackManager feedbackManager;
     private SaiNawLayoutManager layoutManager;
@@ -100,14 +97,12 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
     private boolean hasRetriedWakeUp = false;
     private int activeRecognizerId = 0;
     private int voiceSessionToken = 0;
-    private int voiceAnnouncementToken = 0;
     private String activeVoiceLanguageTag = "my-MM";
     private Runnable pendingVoiceStartTask;
     private Runnable voiceReadyWatchdog;
     private Runnable voiceResultWatchdog;
     private Runnable pendingAnnouncementTask;
     private Runnable pendingSmartEchoTask;
-    private Runnable pendingVoiceAnnouncementTask;
     private final Runnable silenceTalkBackTask = this::silenceTalkBack;
 
     private TextToSpeech shanTts;
@@ -140,7 +135,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         }
     };
 
-    private void cancelPendingTypingSpeechTasks() {
+    private void cancelPendingSpeechTasks() {
         if (pendingSmartEchoTask != null) {
             handler.removeCallbacks(pendingSmartEchoTask);
             pendingSmartEchoTask = null;
@@ -150,19 +145,6 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             pendingAnnouncementTask = null;
         }
         handler.removeCallbacks(silenceTalkBackTask);
-    }
-
-    private void cancelPendingVoiceAnnouncement() {
-        voiceAnnouncementToken++;
-        if (pendingVoiceAnnouncementTask != null) {
-            handler.removeCallbacks(pendingVoiceAnnouncementTask);
-            pendingVoiceAnnouncementTask = null;
-        }
-    }
-
-    private void cancelPendingSpeechTasks() {
-        cancelPendingTypingSpeechTasks();
-        cancelPendingVoiceAnnouncement();
     }
 
     @Override
@@ -315,11 +297,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
-        if (!restarting) {
-            cancelPendingSpeechTasks();
-        } else {
-            cancelPendingTypingSpeechTasks();
-        }
+        cancelPendingSpeechTasks();
         shadowLine.setLength(0);
         currentWord.setLength(0);
         shadowNeedsResync = true;
@@ -1024,7 +1002,6 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             announceMyanmarOfflineStatus("Done (" + characterCount + " chars)");
             android.util.Log.i(MyanmarOfflineRuntime.TAG, "stage=commit_complete chars=" + characterCount);
             if (callback != null) callback.onComplete(true, characterCount);
-            announceVoiceTranscript(normalized);
         });
     }
 
@@ -1034,38 +1011,9 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         announceTextDelayed(text, 0L);
     }
 
+    // Kept so ShanVoiceInput compiles unchanged; TalkBack already reads committed text
+    // via TYPE_VIEW_TEXT_CHANGED, so a second announcement cuts off the first word.
     void announceVoiceTranscript(String text) {
-        if (text == null) return;
-        final String cleanText = stripZwsp(text).trim();
-        if (cleanText.isEmpty()) return;
-        if (accessibilityManager == null || !accessibilityManager.isEnabled()) return;
-
-        cancelPendingVoiceAnnouncement();
-        final int token = voiceAnnouncementToken;
-        scheduleVoiceAnnouncementAttempt(cleanText, token, VOICE_ECHO_DELAY_MS, 0);
-    }
-
-    private void scheduleVoiceAnnouncementAttempt(final String cleanText, final int token,
-                                                  final long delayMs, final int attempt) {
-        Runnable task = new Runnable() {
-            @Override
-            public void run() {
-                if (token != voiceAnnouncementToken) return;
-                pendingVoiceAnnouncementTask = null;
-
-                if (accessibilityManager == null || !accessibilityManager.isEnabled()) return;
-
-                if (isVoicePathPending()) {
-                    if (attempt < VOICE_ECHO_MAX_RETRIES) {
-                        scheduleVoiceAnnouncementAttempt(cleanText, token, VOICE_ECHO_RETRY_DELAY_MS, attempt + 1);
-                    }
-                    return;
-                }
-                dispatchAnnouncement(cleanText);
-            }
-        };
-        pendingVoiceAnnouncementTask = task;
-        handler.postDelayed(task, delayMs);
     }
 
     private boolean isVoicePathPending() {
@@ -1518,7 +1466,6 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                         currentWord.setLength(0);
                         hideCandidatesImmediately();
                         updateShiftState(false);
-                        announceVoiceTranscript(bestResult);
                     }
                 }
             }
