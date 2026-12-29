@@ -16,8 +16,6 @@ public class SaiNawLayoutManager {
     private static final String PREFS_NAME = "KeyboardPrefs";
     private static final String KEY_LAST_LANGUAGE_ID = "last_language_id";
 
-    // Default painted key-fill insets derived from SaiNawKeyboardView audit; override via
-    // SaiNawAccessibilityHelper.setKeyVisualInsetsPx(...) if the exact runtime insets differ.
     static final float DEFAULT_KEY_INSET_LEFT_DP = 1.5f;
     static final float DEFAULT_KEY_INSET_TOP_DP = 2.5f;
     static final float DEFAULT_KEY_INSET_RIGHT_DP = 1.5f;
@@ -72,6 +70,21 @@ public class SaiNawLayoutManager {
 
     static boolean isValidKey(Keyboard.Key k) {
         return k != null && k.codes != null && k.codes.length > 0 && k.codes[0] != -100;
+    }
+
+    static String getEnterKeyLabel(EditorInfo info) {
+        if (info == null) return "Enter";
+        boolean isMultiLine = (info.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+        if (isMultiLine) return "Enter";
+        int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+        switch (action) {
+            case EditorInfo.IME_ACTION_GO: return "Go";
+            case EditorInfo.IME_ACTION_NEXT: return "Next";
+            case EditorInfo.IME_ACTION_SEARCH: return "Search";
+            case EditorInfo.IME_ACTION_SEND: return "Send";
+            case EditorInfo.IME_ACTION_DONE: return "Done";
+            default: return "Enter";
+        }
     }
 
     static int findNearestKeyBounded(List<Keyboard.Key> keys, int x, int y,
@@ -318,20 +331,7 @@ public class SaiNawLayoutManager {
     private int updateEnterKeyLabel() {
         if (currentKeyboard == null || currentEditorInfo == null) return -1;
 
-        boolean isMultiLine = (currentEditorInfo.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
-        int action = currentEditorInfo.imeOptions & EditorInfo.IME_MASK_ACTION;
-        String label = "Enter";
-
-        if (!isMultiLine) {
-            switch (action) {
-                case EditorInfo.IME_ACTION_GO: label = "Go"; break;
-                case EditorInfo.IME_ACTION_NEXT: label = "Next"; break;
-                case EditorInfo.IME_ACTION_SEARCH: label = "Search"; break;
-                case EditorInfo.IME_ACTION_SEND: label = "Send"; break;
-                case EditorInfo.IME_ACTION_DONE: label = "Done"; break;
-                default: label = "Enter"; break;
-            }
-        }
+        String label = getEnterKeyLabel(currentEditorInfo);
 
         List<Keyboard.Key> keys = currentKeyboard.getKeys();
         if (keys == null) return -1;
@@ -375,9 +375,6 @@ public class SaiNawLayoutManager {
                currentKeyboard == shanKeyboard || currentKeyboard == shanShiftKeyboard;
     }
 
-    /**
-     * Compact 48x24 spatial grid (~2.3 KB per keyboard) for bounded O(1) hit testing.
-     */
     private static final class KeyGrid {
         private static final int COLS = 48;
         private static final int ROWS = 24;

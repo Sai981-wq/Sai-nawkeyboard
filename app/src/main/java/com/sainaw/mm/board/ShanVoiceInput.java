@@ -504,6 +504,7 @@ final class ShanVoiceInput {
                         if (service.commitShanTranscript(text)) {
                             cancel();
                             bells.success();
+                            service.announceVoiceTranscript(text);
                         } else {
                             fail("");
                         }
@@ -552,3 +553,4 @@ final class ShanVoiceInput {
         bells.release();
     }
 }
+

@@ -127,6 +127,7 @@ final class MyanmarOfflineVoiceInput {
     private final ExecutorService audioWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService inferenceWorker = Executors.newSingleThreadExecutor();
     private final ShanVoiceBells bells;
+    private final Object stateLock = new Object();
     private volatile State state = State.IDLE;
     private volatile int generation;
     private volatile boolean recording;
@@ -141,24 +142,27 @@ final class MyanmarOfflineVoiceInput {
     }
 
     boolean isActive() {
-        return state != State.IDLE && state != State.DESTROYED;
+        State s = state;
+        return s != State.IDLE && s != State.DESTROYED;
     }
 
     boolean isCapturePending() {
+        if (destroyed) return false;
         return isActive() || recording || openingMicrophone || recorder != null;
     }
 
     void toggle() {
         if (destroyed) return;
-        if (state == State.RECORDING) {
+        State s = state;
+        if (s == State.RECORDING) {
             stopRecording();
             return;
         }
-        if (state == State.PREPARING) {
+        if (s == State.PREPARING) {
             cancel("Canceled");
             return;
         }
-        if (state == State.PROCESSING) {
+        if (s == State.PROCESSING) {
             service.announceMyanmarOfflineStatus("Processing...");
             return;
         }
@@ -178,13 +182,17 @@ final class MyanmarOfflineVoiceInput {
             service.startActivity(intent);
             return;
         }
-        final int token = ++generation;
+        final int token;
+        synchronized (stateLock) {
+            if (destroyed) return;
+            token = ++generation;
+            recording = false;
+            state = State.PREPARING;
+        }
         final long sessionStart = SystemClock.elapsedRealtime();
         final int threads = service.getMyanmarOfflineThreadCount();
         final int settleMs = service.prepareShanVoiceCapture();
         final long settleReadyAt = sessionStart + Math.max(0, settleMs);
-        recording = false;
-        state = State.PREPARING;
         service.announceMyanmarOfflineStatus("Offline Myanmar ON");
         if (!runtime.isLoaded()) service.announceMyanmarOfflineStatus("Preparing model...");
         Log.i(TAG, "stage=voice_start token=" + token + " threads=" + threads + " settle_ms=" + settleMs);
@@ -214,8 +222,10 @@ final class MyanmarOfflineVoiceInput {
         } catch (MyanmarOfflineRuntime.ModelException e) {
             long loadMs = SystemClock.elapsedRealtime() - loadStart;
             main.post(() -> {
-                if (!isCurrent(token)) return;
-                state = State.IDLE;
+                synchronized (stateLock) {
+                    if (!isCurrent(token)) return;
+                    state = State.IDLE;
+                }
                 String status = "Model error [" + e.code + "]: " + e.getMessage();
                 service.announceMyanmarOfflineStatus(status);
                 service.saveMyanmarOfflineSummary("load_ms=" + loadMs + "\nraw_sec=0.00\ntrimmed_sec=0.00\nrms=0.0\npeak=0\ndecode_ms=0\ntotal_ms="
@@ -227,13 +237,17 @@ final class MyanmarOfflineVoiceInput {
 
     @SuppressLint("MissingPermission")
     private void startRecording(int token, int threads, long sessionStart, long loadMs) {
-        if (!isCurrent(token) || state != State.PREPARING || !service.canUseMyanmarOfflineVoice()) {
+        if (!isCurrent(token) || state != State.PREPARING) return;
+        if (!service.canUseMyanmarOfflineVoice()) {
             cancel("Canceled / Input lost");
             return;
         }
-        recording = true;
-        openingMicrophone = true;
-        state = State.RECORDING;
+        synchronized (stateLock) {
+            if (!isCurrent(token) || state != State.PREPARING) return;
+            recording = true;
+            openingMicrophone = true;
+            state = State.RECORDING;
+        }
         audioWorker.execute(() -> capture(token, threads, sessionStart, loadMs));
     }
 
@@ -428,15 +442,20 @@ final class MyanmarOfflineVoiceInput {
                     capturedSquares, capturedPeak, 0L, SystemClock.elapsedRealtime() - sessionStart,
                     -61, "NO_SPEECH");
             main.post(() -> {
-                if (!isCurrent(token)) return;
-                state = State.IDLE;
+                synchronized (stateLock) {
+                    if (!isCurrent(token)) return;
+                    state = State.IDLE;
+                }
                 service.saveMyanmarOfflineSummary(summary);
                 service.announceMyanmarOfflineStatus("No speech detected");
                 bells.error();
             });
             return;
         }
-        state = State.PROCESSING;
+        synchronized (stateLock) {
+            if (!isCurrent(token) || state != State.RECORDING) return;
+            state = State.PROCESSING;
+        }
         main.post(() -> {
             if (isCurrent(token)) service.announceMyanmarOfflineStatus("Processing...");
         });
@@ -552,8 +571,10 @@ final class MyanmarOfflineVoiceInput {
         }
         if (result.text == null || result.text.trim().isEmpty()) {
             main.post(() -> {
-                if (!isCurrent(token)) return;
-                state = State.IDLE;
+                synchronized (stateLock) {
+                    if (!isCurrent(token)) return;
+                    state = State.IDLE;
+                }
                 service.saveMyanmarOfflineSummary(summary);
                 service.announceMyanmarOfflineStatus("No speech detected");
                 bells.error();
@@ -561,7 +582,9 @@ final class MyanmarOfflineVoiceInput {
             return;
         }
         service.commitMyanmarOfflineTranscript(result.text, (inserted, charCount) -> {
-            if (isCurrent(token)) state = State.IDLE;
+            synchronized (stateLock) {
+                if (isCurrent(token)) state = State.IDLE;
+            }
             if (inserted) {
                 service.saveMyanmarOfflineSummary(summary + "\ncommit=1\nchars=" + charCount);
                 bells.success();
@@ -585,8 +608,10 @@ final class MyanmarOfflineVoiceInput {
     }
 
     private void fail(int token, String code, int returnCode, String message, String summary) {
-        if (!isCurrent(token)) return;
-        state = State.IDLE;
+        synchronized (stateLock) {
+            if (!isCurrent(token)) return;
+            state = State.IDLE;
+        }
         String status = "Error [" + code + ", " + returnCode + "]: " + message;
         service.saveMyanmarOfflineSummary(summary);
         service.announceMyanmarOfflineStatus(status);
@@ -605,20 +630,34 @@ final class MyanmarOfflineVoiceInput {
     }
 
     private void cancel(String message) {
-        int token = generation;
-        generation++;
-        recording = false;
+        final int token;
+        synchronized (stateLock) {
+            token = generation;
+            generation++;
+            recording = false;
+            state = destroyed ? State.DESTROYED : State.IDLE;
+        }
         bells.cancelPending();
-        state = destroyed ? State.DESTROYED : State.IDLE;
         service.announceMyanmarOfflineStatus(message);
         Log.i(TAG, "stage=voice_cancel token=" + token + " reason=" + message);
     }
 
     void destroy() {
-        if (destroyed) return;
-        if (isActive()) cancel("Canceled / Input lost");
-        destroyed = true;
-        state = State.DESTROYED;
+        boolean shouldCancel;
+        synchronized (stateLock) {
+            if (destroyed) return;
+            shouldCancel = isActive();
+            if (shouldCancel) {
+                generation++;
+                recording = false;
+            }
+            destroyed = true;
+            state = State.DESTROYED;
+        }
+        if (shouldCancel) {
+            bells.cancelPending();
+            service.announceMyanmarOfflineStatus("Canceled / Input lost");
+        }
         bells.release();
         audioWorker.shutdownNow();
         inferenceWorker.shutdown();

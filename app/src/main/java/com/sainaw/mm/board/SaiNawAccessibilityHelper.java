@@ -42,6 +42,7 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
     private Keyboard currentKeyboard;
     private int currentLanguageId = 0;
     private boolean isCaps = false;
+    private String lastEnterLabel = null;
     private boolean isMmPhoneticEnabled = true;
     private boolean isShanPhoneticEnabled = true;
     private volatile boolean vibrateOn = true;
@@ -192,13 +193,28 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
     }
 
     public void setKeyboard(Keyboard keyboard, int languageId, boolean isCaps) {
-        if (this.currentKeyboard == keyboard && this.currentLanguageId == languageId && this.isCaps == isCaps) {
+        String enterLabel = null;
+        if (keyboard != null) {
+            List<Keyboard.Key> keys = keyboard.getKeys();
+            if (keys != null) {
+                for (Keyboard.Key key : keys) {
+                    if (key != null && key.codes != null && key.codes.length > 0 && key.codes[0] == -4) {
+                        enterLabel = (key.label != null) ? key.label.toString() : null;
+                        break;
+                    }
+                }
+            }
+        }
+        boolean enterChanged = (enterLabel == null ? lastEnterLabel != null : !enterLabel.equals(lastEnterLabel));
+        if (this.currentKeyboard == keyboard && this.currentLanguageId == languageId
+                && this.isCaps == isCaps && !enterChanged) {
             return;
         }
 
         this.currentKeyboard = keyboard;
         this.currentLanguageId = languageId;
         this.isCaps = isCaps;
+        this.lastEnterLabel = enterLabel;
 
         this.isSymbols = false;
         if (keyboard != null) {
@@ -400,7 +416,6 @@ public class SaiNawAccessibilityHelper extends ExploreByTouchHelper {
             return false;
         }
 
-        // Check hover-exit timer BEFORE looking up keys (prevents wrong key firing after Switch Language / Shift / Symbols)
         if (action == AccessibilityNodeInfoCompat.ACTION_CLICK
                 && listener != null
                 && listener.shouldConsumeAccessibilityClick(virtualViewId)) {

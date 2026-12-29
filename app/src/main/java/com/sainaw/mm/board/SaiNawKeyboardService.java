@@ -58,6 +58,9 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
     private static final long VOICE_COMPLETE_SILENCE_MS = 1_800L;
     private static final long VOICE_POSSIBLY_COMPLETE_SILENCE_MS = 1_500L;
     private static final long SMART_ECHO_DELAY_MS = 65L;
+    private static final long VOICE_ECHO_DELAY_MS = 300L;
+    private static final long VOICE_ECHO_RETRY_DELAY_MS = 150L;
+    private static final int VOICE_ECHO_MAX_RETRIES = 4;
 
     private SaiNawFeedbackManager feedbackManager;
     private SaiNawLayoutManager layoutManager;
@@ -97,12 +100,14 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
     private boolean hasRetriedWakeUp = false;
     private int activeRecognizerId = 0;
     private int voiceSessionToken = 0;
+    private int voiceAnnouncementToken = 0;
     private String activeVoiceLanguageTag = "my-MM";
     private Runnable pendingVoiceStartTask;
     private Runnable voiceReadyWatchdog;
     private Runnable voiceResultWatchdog;
     private Runnable pendingAnnouncementTask;
     private Runnable pendingSmartEchoTask;
+    private Runnable pendingVoiceAnnouncementTask;
     private final Runnable silenceTalkBackTask = this::silenceTalkBack;
 
     private TextToSpeech shanTts;
@@ -135,7 +140,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         }
     };
 
-    private void cancelPendingSpeechTasks() {
+    private void cancelPendingTypingSpeechTasks() {
         if (pendingSmartEchoTask != null) {
             handler.removeCallbacks(pendingSmartEchoTask);
             pendingSmartEchoTask = null;
@@ -145,6 +150,19 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             pendingAnnouncementTask = null;
         }
         handler.removeCallbacks(silenceTalkBackTask);
+    }
+
+    private void cancelPendingVoiceAnnouncement() {
+        voiceAnnouncementToken++;
+        if (pendingVoiceAnnouncementTask != null) {
+            handler.removeCallbacks(pendingVoiceAnnouncementTask);
+            pendingVoiceAnnouncementTask = null;
+        }
+    }
+
+    private void cancelPendingSpeechTasks() {
+        cancelPendingTypingSpeechTasks();
+        cancelPendingVoiceAnnouncement();
     }
 
     @Override
@@ -271,7 +289,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             int targetRight = baseRight + navInsets.right;
 
             if (v.getPaddingLeft() != targetLeft
-                    || v.getPaddingTop() != baseTop
+                    || v.getPaddingTop() != targetTop
                     || v.getPaddingRight() != targetRight
                     || v.getPaddingBottom() != targetBottom) {
                 v.setPadding(targetLeft, baseTop, targetRight, targetBottom);
@@ -297,7 +315,11 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
-        cancelPendingSpeechTasks();
+        if (!restarting) {
+            cancelPendingSpeechTasks();
+        } else {
+            cancelPendingTypingSpeechTasks();
+        }
         shadowLine.setLength(0);
         currentWord.setLength(0);
         shadowNeedsResync = true;
@@ -766,7 +788,9 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                     } else {
                         ic.commitText("\n", 1);
                     }
-                    if (effectiveSmartEcho) announceTextDelayed("Enter", SMART_ECHO_DELAY_MS);
+                    if (effectiveSmartEcho) {
+                        announceTextDelayed(SaiNawLayoutManager.getEnterKeyLabel(editorInfo), SMART_ECHO_DELAY_MS);
+                    }
                     saveWordAndReset();
                     shadowLine.setLength(0);
                     shadowNeedsResync = true;
@@ -1000,6 +1024,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             announceMyanmarOfflineStatus("Done (" + characterCount + " chars)");
             android.util.Log.i(MyanmarOfflineRuntime.TAG, "stage=commit_complete chars=" + characterCount);
             if (callback != null) callback.onComplete(true, characterCount);
+            announceVoiceTranscript(normalized);
         });
     }
 
@@ -1007,6 +1032,40 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
 
     public void announceText(String text) {
         announceTextDelayed(text, 0L);
+    }
+
+    void announceVoiceTranscript(String text) {
+        if (text == null) return;
+        final String cleanText = stripZwsp(text).trim();
+        if (cleanText.isEmpty()) return;
+        if (accessibilityManager == null || !accessibilityManager.isEnabled()) return;
+
+        cancelPendingVoiceAnnouncement();
+        final int token = voiceAnnouncementToken;
+        scheduleVoiceAnnouncementAttempt(cleanText, token, VOICE_ECHO_DELAY_MS, 0);
+    }
+
+    private void scheduleVoiceAnnouncementAttempt(final String cleanText, final int token,
+                                                  final long delayMs, final int attempt) {
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (token != voiceAnnouncementToken) return;
+                pendingVoiceAnnouncementTask = null;
+
+                if (accessibilityManager == null || !accessibilityManager.isEnabled()) return;
+
+                if (isVoicePathPending()) {
+                    if (attempt < VOICE_ECHO_MAX_RETRIES) {
+                        scheduleVoiceAnnouncementAttempt(cleanText, token, VOICE_ECHO_RETRY_DELAY_MS, attempt + 1);
+                    }
+                    return;
+                }
+                dispatchAnnouncement(cleanText);
+            }
+        };
+        pendingVoiceAnnouncementTask = task;
+        handler.postDelayed(task, delayMs);
     }
 
     private boolean isVoicePathPending() {
@@ -1041,23 +1100,26 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         if (isVoicePathPending()) return;
 
         if (layoutManager != null && layoutManager.currentLanguageId == 2 && useShanPhonetic && !isNativeTalkBackText(text)) {
-            silenceTalkBack();
-            handler.removeCallbacks(silenceTalkBackTask);
-            handler.postDelayed(silenceTalkBackTask, 15);
-            handler.postDelayed(silenceTalkBackTask, 40);
-
             long now = System.currentTimeMillis();
-            if (!(text.equals(lastShanText) && (now - lastShanTime < 80))) {
-                if (shanTts != null) {
-                    Bundle params = new Bundle();
-                    params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ACCESSIBILITY);
-                    isShanTtsSpeaking = true;
-                    shanTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "shan_tts_utterance");
-                }
-                lastShanText = text;
-                lastShanTime = now;
+            if (text.equals(lastShanText) && (now - lastShanTime < 80)) {
+                return;
             }
-            return;
+            if (shanTts != null) {
+                Bundle params = new Bundle();
+                params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ACCESSIBILITY);
+                int speakResult = shanTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "shan_tts_utterance");
+                if (speakResult == TextToSpeech.SUCCESS) {
+                    silenceTalkBack();
+                    handler.removeCallbacks(silenceTalkBackTask);
+                    handler.postDelayed(silenceTalkBackTask, 15);
+                    handler.postDelayed(silenceTalkBackTask, 40);
+                    isShanTtsSpeaking = true;
+                    lastShanText = text;
+                    lastShanTime = now;
+                    return;
+                }
+                isShanTtsSpeaking = false;
+            }
         }
 
         handler.removeCallbacks(silenceTalkBackTask);
@@ -1450,14 +1512,13 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                 InputConnection ic = getCurrentInputConnection();
                 if (!bestResult.isEmpty() && ic != null) {
                     String committed = bestResult + " ";
-                    ic.commitText(committed, 1);
-                    if (inputLogic != null) inputLogic.resetPreVowelState();
-                    appendToShadow(committed);
-                    currentWord.setLength(0);
-                    hideCandidatesImmediately();
-                    updateShiftState(false);
-                    if (keyboardView != null && accessibilityManager != null && accessibilityManager.isEnabled()) {
-                        keyboardView.announceForAccessibility(bestResult);
+                    if (ic.commitText(committed, 1)) {
+                        if (inputLogic != null) inputLogic.resetPreVowelState();
+                        appendToShadow(committed);
+                        currentWord.setLength(0);
+                        hideCandidatesImmediately();
+                        updateShiftState(false);
+                        announceVoiceTranscript(bestResult);
                     }
                 }
             }
