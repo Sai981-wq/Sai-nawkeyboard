@@ -289,7 +289,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             int targetRight = baseRight + navInsets.right;
 
             if (v.getPaddingLeft() != targetLeft
-                    || v.getPaddingTop() != targetTop
+                    || v.getPaddingTop() != baseTop
                     || v.getPaddingRight() != targetRight
                     || v.getPaddingBottom() != targetBottom) {
                 v.setPadding(targetLeft, baseTop, targetRight, targetBottom);
