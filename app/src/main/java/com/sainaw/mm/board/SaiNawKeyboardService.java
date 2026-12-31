@@ -139,7 +139,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         final int navClearancePx = Math.round(8f * (density > 0f ? density : 1f));
 
         ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
-            Insets navInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
+            androidx.core.graphics.Insets navInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
 
             int targetBottom = (navInsets.bottom > 0)
                     ? Math.max(baseBottom, navInsets.bottom + navClearancePx)
@@ -228,7 +228,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         updateShiftState(true);
     }
 
-    private void cancelActiveInputs() {
+    private void cancelActiveVoiceInputs() {
         if (echoController != null) echoController.cancelPendingSpeechTasks();
         if (shanVoiceInput != null) shanVoiceInput.cancel();
         if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
