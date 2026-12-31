@@ -8,17 +8,35 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import okhttp3.Call;
+import okhttp3.EventListener;
+import okhttp3.MediaType;
+import okhttp3.MultipartBody;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 final class ShanVoiceInput {
-    static final String ENDPOINT = "https://myandev-myantts.hf.space/transcribe";
+    // After deploying the Cloudflare Worker, switch ENDPOINTS to:
+    // "https://stt.myanmarreader.online/transcribe",
+    // "https://myandev-myantts.hf.space/transcribe"
+    static final String[] ENDPOINTS = {
+            "https://myandev-myantts.hf.space/transcribe"
+    };
+
+    private static final long CONNECT_TIMEOUT_SECONDS = 12L;
+    private static final long REQUEST_TIMEOUT_SECONDS = 60L;
+    private static final long UPLOAD_DEADLINE_MS = 80_000L;
+    private static final int MAX_RESPONSE_BYTES = 65_536;
+
     private static final int RATE = 16000;
     private static final int MAX_PCM_BYTES = RATE * 2 * 30;
     private static final int[] SHAN_SOURCES = {
@@ -26,6 +44,40 @@ final class ShanVoiceInput {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.MIC
     };
+
+    private static final Object CLIENT_LOCK = new Object();
+    private static volatile OkHttpClient sharedClient;
+
+    private static final EventListener HEADERS_LISTENER = new EventListener() {
+        @Override
+        public void requestHeadersStart(Call call) {
+            AtomicBoolean flag = call.request().tag(AtomicBoolean.class);
+            if (flag != null) {
+                flag.set(true);
+            }
+        }
+    };
+
+    private static OkHttpClient getHttpClient() {
+        OkHttpClient current = sharedClient;
+        if (current != null) return current;
+        synchronized (CLIENT_LOCK) {
+            if (sharedClient == null) {
+                sharedClient = new OkHttpClient.Builder()
+                        .dns(ShanVoiceDns.create())
+                        .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .readTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .writeTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .callTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .retryOnConnectionFailure(false)
+                        .eventListenerFactory(call -> HEADERS_LISTENER)
+                        .build();
+            }
+            return sharedClient;
+        }
+    }
 
     private enum State { IDLE, STARTING, RECORDING, STOPPING, UPLOADING }
 
@@ -41,7 +93,7 @@ final class ShanVoiceInput {
     private volatile int generation;
     private volatile boolean recording;
     private volatile ShanMicrophone recorder;
-    private volatile HttpURLConnection connection;
+    private volatile Call activeCall;
     private State state = State.IDLE;
     private boolean visible;
     private boolean destroyed;
@@ -331,111 +383,107 @@ final class ShanVoiceInput {
                     fail();
                 }
             };
-            main.postDelayed(deadline, 45000);
+            main.postDelayed(deadline, UPLOAD_DEADLINE_MS);
         };
         if (Looper.myLooper() == Looper.getMainLooper()) updateState.run();
         else main.post(updateState);
 
         try {
-            worker.execute(() -> {
-                int maxRetries = 2;
-                boolean success = false;
-
-                for (int attempt = 0; attempt <= maxRetries && !success; attempt++) {
-                    if (generation != token || destroyed) return;
-                    HttpURLConnection http = null;
-                    boolean nonRetryable = false;
-                    try {
-                        http = (HttpURLConnection) new URL(ENDPOINT).openConnection();
-                        connection = http;
-                        http.setRequestMethod("POST");
-                        http.setConnectTimeout(10000);
-                        http.setReadTimeout(25000);
-                        http.setInstanceFollowRedirects(true);
-                        http.setDoOutput(true);
-
-                        String boundary = "ShanVoice" + UUID.randomUUID().toString().replace("-", "");
-                        byte[] payload = encoded.bytes;
-                        byte[] langPart = ("--" + boundary
-                                + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n"
-                                + langCode + "\r\n").getBytes(StandardCharsets.UTF_8);
-                        byte[] head = encoded.multipartHead(boundary);
-                        byte[] tail = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
-
-                        http.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-                        http.setRequestProperty("Accept", "application/json");
-                        http.setFixedLengthStreamingMode(langPart.length + head.length + payload.length + tail.length);
-
-                        try (OutputStream out = http.getOutputStream()) {
-                            if (generation != token) return;
-                            out.write(langPart);
-                            out.write(head);
-                            for (int offset = 0; offset < payload.length; offset += 8192) {
-                                if (generation != token || !KeyboardUtils.isUserUnlocked(service)) return;
-                                out.write(payload, offset, Math.min(8192, payload.length - offset));
-                            }
-                            if (generation != token || !KeyboardUtils.isUserUnlocked(service)) return;
-                            out.write(tail);
-                        }
-
-                        int code = http.getResponseCode();
-                        if (code >= 400 && code < 500 && code != 408) {
-                            nonRetryable = true;
-                            throw new IOException("HTTP Error: " + code);
-                        }
-                        if (code < 200 || code >= 300) throw new IOException("HTTP Error: " + code);
-
-                        ByteArrayOutputStream body = new ByteArrayOutputStream();
-                        try (InputStream in = http.getInputStream()) {
-                            byte[] buffer = new byte[4096];
-                            int n;
-                            while ((n = in.read(buffer)) != -1) {
-                                if (generation != token) return;
-                                if (body.size() + n > 65536) throw new IOException("Response too large");
-                                body.write(buffer, 0, n);
-                            }
-                        }
-
-                        Object value = new JSONObject(new String(body.toByteArray(), StandardCharsets.UTF_8)).opt("text");
-                        if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
-                            throw new IOException("Empty text");
-                        }
-
-                        final String text = ((String) value).trim() + " ";
-                        success = true;
-
-                        main.post(() -> {
-                            if (destroyed || generation != token || state != State.UPLOADING) return;
-                            clearDeadline();
-                            if (service.commitShanTranscript(text)) {
-                                cancel();
-                                bells.success();
-                            } else {
-                                fail();
-                            }
-                        });
-                    } catch (Exception e) {
-                        if (nonRetryable || attempt == maxRetries) {
-                            main.post(() -> {
-                                if (destroyed || generation != token || state != State.UPLOADING) return;
-                                clearDeadline();
-                                fail();
-                            });
-                        } else {
-                            try {
-                                Thread.sleep(1000);
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                return;
-                            }
-                        }
-                    } finally {
-                        if (http != null) http.disconnect();
-                        if (connection == http) connection = null;
-                    }
-                }
-            });
+            worker.execute(() -> executeUpload(encoded, token, langCode));
         } catch (RejectedExecutionException shuttingDown) { }
+    }
+
+    private void executeUpload(ShanVoiceAudio encoded, int token, String langCode) {
+        RequestBody fileBody = RequestBody.create(encoded.bytes, MediaType.parse(encoded.mime));
+        RequestBody multipartBody = new MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("language", langCode)
+                .addFormDataPart("file", encoded.filename, fileBody)
+                .build();
+
+        OkHttpClient client = getHttpClient();
+
+        for (int i = 0; i < ENDPOINTS.length; i++) {
+            if (generation != token || destroyed || !KeyboardUtils.isUserUnlocked(service)) return;
+
+            AtomicBoolean headersStarted = new AtomicBoolean(false);
+            Request request = new Request.Builder()
+                    .url(ENDPOINTS[i])
+                    .header("Accept", "application/json")
+                    .post(multipartBody)
+                    .tag(AtomicBoolean.class, headersStarted)
+                    .build();
+
+            Call call = client.newCall(request);
+            activeCall = call;
+            try (Response response = call.execute()) {
+                if (generation != token || destroyed) return;
+                if (!response.isSuccessful()) {
+                    throw new IOException("HTTP Error: " + response.code());
+                }
+
+                ResponseBody body = response.body();
+                if (body == null) {
+                    throw new IOException("Empty response body");
+                }
+
+                String jsonText = readBoundedUtf8(body.byteStream(), token);
+                if (jsonText == null) return;
+
+                Object value = new JSONObject(jsonText).opt("text");
+                if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
+                    throw new IOException("Empty text");
+                }
+
+                final String text = ((String) value).trim() + " ";
+                main.post(() -> {
+                    if (destroyed || generation != token || state != State.UPLOADING) return;
+                    clearDeadline();
+                    if (service.commitShanTranscript(text)) {
+                        cancel();
+                        bells.success();
+                    } else {
+                        fail();
+                    }
+                });
+                return;
+            } catch (IOException e) {
+                if (generation != token || destroyed) return;
+                if (!headersStarted.get() && i < ENDPOINTS.length - 1) {
+                    continue;
+                }
+                postUploadFailure(token);
+                return;
+            } catch (Exception e) {
+                if (generation != token || destroyed) return;
+                postUploadFailure(token);
+                return;
+            } finally {
+                if (activeCall == call) activeCall = null;
+            }
+        }
+    }
+
+    private String readBoundedUtf8(InputStream in, int token) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            if (generation != token || destroyed) return null;
+            if (body.size() + n > MAX_RESPONSE_BYTES) {
+                throw new IOException("Response too large");
+            }
+            body.write(buffer, 0, n);
+        }
+        return new String(body.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private void postUploadFailure(int token) {
+        main.post(() -> {
+            if (destroyed || generation != token || state != State.UPLOADING) return;
+            clearDeadline();
+            fail();
+        });
     }
 
     private void clearDeadline() {
@@ -452,8 +500,10 @@ final class ShanVoiceInput {
         clearDeadline();
         bells.cancelPending();
         stopMicrophone();
-        HttpURLConnection http = connection;
-        if (http != null) new Thread(http::disconnect, "ShanVoiceCancel").start();
+        Call call = activeCall;
+        if (call != null) {
+            new Thread(call::cancel, "ShanVoiceCancel").start();
+        }
         state = State.IDLE;
     }
 
@@ -467,4 +517,3 @@ final class ShanVoiceInput {
         audioStopper.shutdown();
     }
 }
-
