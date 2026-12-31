@@ -4,8 +4,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.inputmethodservice.Keyboard;
 import android.inputmethodservice.KeyboardView;
-import android.os.Build;
-import android.os.UserManager;
 import android.view.inputmethod.EditorInfo;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -13,7 +11,6 @@ import java.util.List;
 import java.util.Map;
 
 public class SaiNawLayoutManager {
-    private static final String PREFS_NAME = "KeyboardPrefs";
     private static final String KEY_LAST_LANGUAGE_ID = "last_language_id";
 
     static final float DEFAULT_KEY_INSET_LEFT_DP = 1.5f;
@@ -74,10 +71,8 @@ public class SaiNawLayoutManager {
 
     static String getEnterKeyLabel(EditorInfo info) {
         if (info == null) return "Enter";
-        boolean isMultiLine = (info.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
-        if (isMultiLine) return "Enter";
-        int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
-        switch (action) {
+        if ((info.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0) return "Enter";
+        switch (info.imeOptions & EditorInfo.IME_MASK_ACTION) {
             case EditorInfo.IME_ACTION_GO: return "Go";
             case EditorInfo.IME_ACTION_NEXT: return "Next";
             case EditorInfo.IME_ACTION_SEARCH: return "Search";
@@ -114,33 +109,7 @@ public class SaiNawLayoutManager {
                 || y < minTop - topTolPx || y >= maxBottom + bottomTolPx) {
             return -1;
         }
-
-        int gapTolSq = gapTolPx * gapTolPx;
-        int bestIdx = -1;
-        int minDist = Integer.MAX_VALUE;
-
-        for (int i = 0; i < keys.size(); i++) {
-            Keyboard.Key k = keys.get(i);
-            if (!isValidKey(k)) continue;
-            if (KeyGrid.contains(k, x, y)) return i;
-            int dist = KeyGrid.distSq(k, x, y);
-            if (dist <= gapTolSq && dist < minDist) {
-                minDist = dist;
-                bestIdx = i;
-            }
-        }
-        return bestIdx;
-    }
-
-    private SharedPreferences getSafePrefs() {
-        Context safeCtx = context;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            UserManager um = (UserManager) context.getSystemService(Context.USER_SERVICE);
-            if (um == null || !um.isUserUnlocked()) {
-                safeCtx = context.createDeviceProtectedStorageContext();
-            }
-        }
-        return safeCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return KeyGrid.findNearestLinear(keys, x, y, gapTolPx * gapTolPx);
     }
 
     public void loadLanguageSettings(SharedPreferences prefs) {
@@ -240,9 +209,9 @@ public class SaiNawLayoutManager {
         }
 
         int inputType = currentEditorInfo.inputType & EditorInfo.TYPE_MASK_CLASS;
-        if (inputType == EditorInfo.TYPE_CLASS_PHONE ||
-            inputType == EditorInfo.TYPE_CLASS_NUMBER ||
-            inputType == EditorInfo.TYPE_CLASS_DATETIME) {
+        if (inputType == EditorInfo.TYPE_CLASS_PHONE
+                || inputType == EditorInfo.TYPE_CLASS_NUMBER
+                || inputType == EditorInfo.TYPE_CLASS_DATETIME) {
             currentKeyboard = numberKeyboard;
             isSymbols = true;
             isCaps = false;
@@ -268,17 +237,17 @@ public class SaiNawLayoutManager {
             } else if (isSymbols) {
                 if (currentKeyboard == numberKeyboard) {
                     nextKeyboard = numberKeyboard;
+                } else if (currentLanguageId == 1) {
+                    nextKeyboard = isCaps ? symbolsMmShiftKeyboard : symbolsMmKeyboard;
                 } else {
-                    if (currentLanguageId == 1) {
-                        nextKeyboard = isCaps ? symbolsMmShiftKeyboard : symbolsMmKeyboard;
-                    } else {
-                        nextKeyboard = isCaps ? symbolsEnShiftKeyboard : symbolsEnKeyboard;
-                    }
+                    nextKeyboard = isCaps ? symbolsEnShiftKeyboard : symbolsEnKeyboard;
                 }
+            } else if (currentLanguageId == 1) {
+                nextKeyboard = isCaps ? myanmarShiftKeyboard : myanmarKeyboard;
+            } else if (currentLanguageId == 2) {
+                nextKeyboard = isCaps ? shanShiftKeyboard : shanKeyboard;
             } else {
-                if (currentLanguageId == 1) nextKeyboard = isCaps ? myanmarShiftKeyboard : myanmarKeyboard;
-                else if (currentLanguageId == 2) nextKeyboard = isCaps ? shanShiftKeyboard : shanKeyboard;
-                else nextKeyboard = isCaps ? qwertyShiftKeyboard : qwertyKeyboard;
+                nextKeyboard = isCaps ? qwertyShiftKeyboard : qwertyKeyboard;
             }
             currentKeyboard = (nextKeyboard != null) ? nextKeyboard : qwertyKeyboard;
             applyKeyboard();
@@ -330,7 +299,6 @@ public class SaiNawLayoutManager {
 
     private int updateEnterKeyLabel() {
         if (currentKeyboard == null || currentEditorInfo == null) return -1;
-
         String label = getEnterKeyLabel(currentEditorInfo);
 
         List<Keyboard.Key> keys = currentKeyboard.getKeys();
@@ -354,10 +322,8 @@ public class SaiNawLayoutManager {
     public void changeLanguage() {
         if (enabledLanguages.isEmpty()) return;
         int currentIndex = enabledLanguages.indexOf(currentLanguageId);
-        int nextIndex = (currentIndex + 1) % enabledLanguages.size();
-        currentLanguageId = enabledLanguages.get(nextIndex);
-
-        saveCurrentLanguage(getSafePrefs());
+        currentLanguageId = enabledLanguages.get((currentIndex + 1) % enabledLanguages.size());
+        saveCurrentLanguage(KeyboardUtils.getSafePrefs(context));
 
         isCaps = false;
         isSymbols = false;
@@ -370,9 +336,10 @@ public class SaiNawLayoutManager {
 
     public Keyboard getCurrentKeyboard() { return currentKeyboard; }
     public List<Keyboard.Key> getCurrentKeys() { return currentKeyboard != null ? currentKeyboard.getKeys() : null; }
+
     public boolean isShanOrMyanmar() {
-        return currentKeyboard == myanmarKeyboard || currentKeyboard == myanmarShiftKeyboard ||
-               currentKeyboard == shanKeyboard || currentKeyboard == shanShiftKeyboard;
+        return currentKeyboard == myanmarKeyboard || currentKeyboard == myanmarShiftKeyboard
+                || currentKeyboard == shanKeyboard || currentKeyboard == shanShiftKeyboard;
     }
 
     private static final class KeyGrid {
@@ -411,18 +378,17 @@ public class SaiNawLayoutManager {
             if (keys != null) {
                 for (int i = 0; i < keys.size(); i++) {
                     Keyboard.Key k = keys.get(i);
-                    if (k != null) {
-                        int r = k.x + k.width;
-                        int b = k.y + k.height;
-                        if (r > maxW) maxW = r;
-                        if (b > maxH) maxH = b;
-                        if (isValidKey(k)) {
-                            foundValid = true;
-                            if (k.x < minL) minL = k.x;
-                            if (k.y < minT) minT = k.y;
-                            if (r > maxR) maxR = r;
-                            if (b > maxB) maxB = b;
-                        }
+                    if (k == null) continue;
+                    int r = k.x + k.width;
+                    int b = k.y + k.height;
+                    if (r > maxW) maxW = r;
+                    if (b > maxH) maxH = b;
+                    if (isValidKey(k)) {
+                        foundValid = true;
+                        if (k.x < minL) minL = k.x;
+                        if (k.y < minT) minT = k.y;
+                        if (r > maxR) maxR = r;
+                        if (b > maxB) maxB = b;
                     }
                 }
             }
@@ -451,12 +417,12 @@ public class SaiNawLayoutManager {
                 int rowOffset = r * COLS;
                 for (int c = 0; c < COLS; c++) {
                     int cx = ((c * 2 + 1) * width) / (COLS * 2);
-                    cells[rowOffset + c] = (short) findNearestLinear(cx, cy, maxCellDistSq);
+                    cells[rowOffset + c] = (short) findNearestLinear(keys, cx, cy, maxCellDistSq);
                 }
             }
         }
 
-        private int findNearestLinear(int x, int y, int maxDistSq) {
+        static int findNearestLinear(List<Keyboard.Key> keys, int x, int y, int maxDistSq) {
             int bestIdx = -1;
             int minDist = Integer.MAX_VALUE;
             for (int i = 0; i < keys.size(); i++) {
@@ -482,12 +448,8 @@ public class SaiNawLayoutManager {
             int clampedX = x < 0 ? 0 : (x >= width ? width - 1 : x);
             int clampedY = y < 0 ? 0 : (y >= height ? height - 1 : y);
 
-            int col = (clampedX * COLS) / width;
-            int row = (clampedY * ROWS) / height;
-            if (col < 0) col = 0;
-            else if (col >= COLS) col = COLS - 1;
-            if (row < 0) row = 0;
-            else if (row >= ROWS) row = ROWS - 1;
+            int col = Math.max(0, Math.min(COLS - 1, (clampedX * COLS) / width));
+            int row = Math.max(0, Math.min(ROWS - 1, (clampedY * ROWS) / height));
 
             int primaryIdx = cells[row * COLS + col];
             int bestIdx = -1;

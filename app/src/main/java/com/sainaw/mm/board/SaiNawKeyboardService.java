@@ -1,218 +1,97 @@
 package com.sainaw.mm.board;
 
-import android.Manifest;
-import android.content.BroadcastReceiver;
-import android.content.ComponentName;
-import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
+import android.content.ComponentCallbacks2;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
-import android.graphics.Color;
 import android.inputmethodservice.InputMethodService;
 import android.inputmethodservice.Keyboard;
 import android.inputmethodservice.KeyboardView;
-import android.media.AudioAttributes;
-import android.media.AudioManager;
-import android.os.Build;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.UserManager;
-import android.speech.RecognitionListener;
-import android.speech.RecognitionService;
-import android.speech.RecognizerIntent;
-import android.speech.SpeechRecognizer;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
-import android.view.Gravity;
+import android.util.Log;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
-import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
-import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 import androidx.annotation.NonNull;
-import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import java.text.Normalizer;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public class SaiNawKeyboardService extends InputMethodService implements KeyboardView.OnKeyboardActionListener {
+    private static final int KEYCODE_EMOJI = -7;
 
-    private static final int ERROR_SERVER_DISCONNECTED_COMPAT = 11;
-    private static final long VOICE_READY_TIMEOUT_MS = 6_500L;
-    private static final long VOICE_RESULT_TIMEOUT_MS = 8_000L;
-    private static final long VOICE_RETRY_DELAY_MS = 450L;
-    private static final long VOICE_COMPLETE_SILENCE_MS = 1_800L;
-    private static final long VOICE_POSSIBLY_COMPLETE_SILENCE_MS = 1_500L;
-    private static final long SMART_ECHO_DELAY_MS = 65L;
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
     private SaiNawFeedbackManager feedbackManager;
     private SaiNawLayoutManager layoutManager;
     private SaiNawTouchHandler touchHandler;
     private SaiNawAccessibilityHelper accessibilityHelper;
     private SaiNawTextProcessor textProcessor;
-    private SaiNawInputLogic inputLogic;
-    private SaiNawPhoneticManager phoneticManager;
-    private SaiNawEmojiManager emojiManager;
-    private SuggestionDB suggestionDB;
-    private AccessibilityManager accessibilityManager;
+    private SaiNawLabelManager labelManager;
+    private SaiNawEchoController echoController;
+    private SaiNawCandidateController candidateController;
 
     private KeyboardView keyboardView;
-    private LinearLayout candidateContainer;
-    private List<TextView> candidateViews = new ArrayList<>();
-
-    private static final int SHADOW_MAX_LEN = 128;
-    private final StringBuilder shadowLine = new StringBuilder(SHADOW_MAX_LEN);
-    private final StringBuilder currentWord = new StringBuilder(64);
-    private boolean shadowNeedsResync = true;
     private boolean hasTextSelection = false;
-
-    private boolean isReceiverRegistered = false;
-    private boolean useSmartEcho = false;
     private boolean autoCapsEnabled = true;
-    private boolean useMmPhonetic = true;
-    private boolean useShanPhonetic = true;
     private boolean manualShiftOverride = false;
     private boolean isCurrentDarkTheme = false;
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor();
-
-    private SpeechRecognizer speechRecognizer;
-    private boolean isListening = false;
-    private boolean isSpeechReady = false;
-    private boolean hasRetriedWakeUp = false;
-    private int activeRecognizerId = 0;
-    private int voiceSessionToken = 0;
-    private String activeVoiceLanguageTag = "my-MM";
-    private Runnable pendingVoiceStartTask;
-    private Runnable voiceReadyWatchdog;
-    private Runnable voiceResultWatchdog;
-    private Runnable pendingAnnouncementTask;
-    private Runnable pendingSmartEchoTask;
-    private final Runnable silenceTalkBackTask = this::silenceTalkBack;
-
-    private TextToSpeech shanTts;
-    private volatile boolean isShanTtsSpeaking = false;
+    private ShanVoiceBells voiceBells;
     private ShanVoiceInput shanVoiceInput;
     private MyanmarOfflineVoiceInput myanmarOfflineVoiceInput;
+    private SystemVoiceInput systemVoiceInput;
     private int voiceLanguageId = -1;
-
-    private String lastShanText = "";
-    private long lastShanTime = 0;
-
-    private static final int KEYCODE_EMOJI = -7;
-    private static final char ZWSP = '\u200B';
-
-    private final Runnable pendingCandidateUpdate = this::performCandidateSearch;
-
-    private final View.OnClickListener candidateListener = v -> {
-        String suggestion = (String) v.getTag();
-        if (suggestion != null) pickSuggestion(suggestion);
-    };
-
-    private final BroadcastReceiver userUnlockReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_USER_UNLOCKED.equals(intent.getAction())) {
-                dbExecutor.execute(() -> {
-                    if (suggestionDB == null) suggestionDB = SuggestionDB.getInstance(SaiNawKeyboardService.this);
-                });
-            }
-        }
-    };
-
-    private void cancelPendingSpeechTasks() {
-        if (pendingSmartEchoTask != null) {
-            handler.removeCallbacks(pendingSmartEchoTask);
-            pendingSmartEchoTask = null;
-        }
-        if (pendingAnnouncementTask != null) {
-            handler.removeCallbacks(pendingAnnouncementTask);
-            pendingAnnouncementTask = null;
-        }
-        handler.removeCallbacks(silenceTalkBackTask);
-    }
 
     @Override
     public View onCreateInputView() {
-        handler.removeCallbacks(pendingCandidateUpdate);
-        cancelPendingSpeechTasks();
-        destroySpeechRecognizer(false);
+        if (echoController != null) echoController.release();
+        if (systemVoiceInput != null) systemVoiceInput.destroy();
+        if (touchHandler != null) touchHandler.cancelAllLongPress();
         if (accessibilityHelper != null) accessibilityHelper.shutdown();
         if (feedbackManager != null) feedbackManager.release();
         if (shanVoiceInput != null) shanVoiceInput.destroy();
         if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
-        if (shanTts != null) {
-            isShanTtsSpeaking = false;
-            try { shanTts.stop(); shanTts.shutdown(); } catch (Exception ignored) { }
-        }
 
         feedbackManager = new SaiNawFeedbackManager(this);
         layoutManager = new SaiNawLayoutManager(this);
-        emojiManager = new SaiNawEmojiManager(this);
-        touchHandler = new SaiNawTouchHandler(this, layoutManager, feedbackManager, emojiManager);
-
+        labelManager = new SaiNawLabelManager(this);
+        touchHandler = new SaiNawTouchHandler(this, layoutManager, feedbackManager, labelManager);
         textProcessor = new SaiNawTextProcessor();
-        inputLogic = new SaiNawInputLogic(textProcessor, layoutManager);
-        phoneticManager = new SaiNawPhoneticManager(this);
-        accessibilityManager = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
 
-        shanTts = new TextToSpeech(this, status -> {
-            if (status == TextToSpeech.SUCCESS) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    AudioAttributes attrs = new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build();
-                    shanTts.setAudioAttributes(attrs);
-                }
-                shanTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override public void onStart(String utteranceId) { isShanTtsSpeaking = true; }
-                    @Override public void onDone(String utteranceId) { isShanTtsSpeaking = false; }
-                    @Override public void onError(String utteranceId) { isShanTtsSpeaking = false; }
-                    @Override public void onError(String utteranceId, int errorCode) { isShanTtsSpeaking = false; }
-                });
-            }
-        }, "com.shan.tts");
+        AccessibilityManager accessibilityManager =
+                (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+        echoController = new SaiNawEchoController(this, handler, accessibilityManager);
+        systemVoiceInput = new SystemVoiceInput(this, handler);
 
-        Context safeContext = getSafeContext();
-        SharedPreferences prefs = safeContext.getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE);
-
+        SharedPreferences prefs = KeyboardUtils.getSafePrefs(this);
         feedbackManager.loadSettings(prefs);
         touchHandler.loadSettings(prefs);
         layoutManager.initKeyboards(prefs);
-        useSmartEcho = prefs.getBoolean("smart_echo", false);
+        labelManager.setLanguageId(layoutManager.currentLanguageId);
+        echoController.loadSettings(prefs);
         autoCapsEnabled = prefs.getBoolean("auto_caps", true);
-        useMmPhonetic = prefs.getBoolean("use_phonetic_sounds", true);
-        useShanPhonetic = prefs.getBoolean("use_shan_phonetic_sounds", true);
 
         isCurrentDarkTheme = prefs.getBoolean("dark_theme", false);
-        View layout = getLayoutInflater().inflate(isCurrentDarkTheme ? R.layout.input_view_dark : R.layout.input_view, null);
+        View layout = getLayoutInflater().inflate(
+                isCurrentDarkTheme ? R.layout.input_view_dark : R.layout.input_view, null);
         keyboardView = layout.findViewById(R.id.keyboard_view);
-        candidateContainer = layout.findViewById(R.id.candidates_container);
-        initCandidateViews(isCurrentDarkTheme);
-        shanVoiceInput = new ShanVoiceInput(this, (LinearLayout) layout, isCurrentDarkTheme);
-        if (myanmarOfflineVoiceInput == null) myanmarOfflineVoiceInput = new MyanmarOfflineVoiceInput(this);
 
-        if (isUserUnlocked()) {
-            dbExecutor.execute(() -> suggestionDB = SuggestionDB.getInstance(SaiNawKeyboardService.this));
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isReceiverRegistered) {
-            registerReceiver(userUnlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
-            isReceiverRegistered = true;
+        if (candidateController == null) {
+            candidateController = new SaiNawCandidateController(this, handler);
+        }
+        candidateController.bindView(layout.findViewById(R.id.candidates_container), isCurrentDarkTheme);
+
+        if (voiceBells == null) voiceBells = new ShanVoiceBells(this);
+        shanVoiceInput = new ShanVoiceInput(this, voiceBells);
+        if (myanmarOfflineVoiceInput == null) {
+            myanmarOfflineVoiceInput = new MyanmarOfflineVoiceInput(this, voiceBells);
         }
 
         keyboardView.setOnKeyboardActionListener(this);
@@ -237,15 +116,14 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             public void onCustomAnnounce(String text) {
                 announceText(text);
             }
-        }, phoneticManager, emojiManager);
+        }, labelManager, feedbackManager);
 
         accessibilityHelper.setLayoutManager(layoutManager);
-        accessibilityHelper.loadHapticSettings(prefs);
-        accessibilityHelper.setPhoneticEnabled(useMmPhonetic, useShanPhonetic);
+        accessibilityHelper.setPhoneticEnabled(
+                echoController.isMmPhoneticEnabled(), echoController.isShanPhoneticEnabled());
         ViewCompat.setAccessibilityDelegate(keyboardView, accessibilityHelper);
 
         keyboardView.setOnHoverListener((v, event) -> handleKeyboardHover(event));
-
         applyNavigationBarInsets(layout);
         return layout;
     }
@@ -261,8 +139,7 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         final int navClearancePx = Math.round(8f * (density > 0f ? density : 1f));
 
         ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
-            androidx.core.graphics.Insets navInsets =
-                    windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
+            Insets navInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars());
 
             int targetBottom = (navInsets.bottom > 0)
                     ? Math.max(baseBottom, navInsets.bottom + navClearancePx)
@@ -288,7 +165,6 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                     v.removeOnAttachStateChangeListener(this);
                     ViewCompat.requestApplyInsets(v);
                 }
-
                 @Override
                 public void onViewDetachedFromWindow(@NonNull View v) { }
             });
@@ -297,58 +173,44 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
 
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
-        cancelPendingSpeechTasks();
-        shadowLine.setLength(0);
-        currentWord.setLength(0);
-        shadowNeedsResync = true;
+        if (echoController != null) {
+            echoController.cancelPendingSpeechTasks();
+            echoController.resetShadow(true);
+        }
         if (!restarting) {
-            if (shanVoiceInput != null) shanVoiceInput.cancel();
-            if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
-            stopSpeechListeningIfActive();
+            cancelActiveVoiceInputs();
             hasTextSelection = false;
-            if (inputLogic != null) inputLogic.resetPreVowelState();
+            if (textProcessor != null) textProcessor.resetPreVowelState();
             if (touchHandler != null) touchHandler.reset();
         }
         super.onStartInput(attribute, restarting);
         if (layoutManager != null) {
             layoutManager.updateEditorInfo(attribute);
-            if (!restarting) {
-                layoutManager.determineKeyboardForInputType();
-            }
+            if (!restarting) layoutManager.determineKeyboardForInputType();
         }
     }
 
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
-        SharedPreferences prefs = getSafeContext().getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE);
-        boolean newDarkTheme = prefs.getBoolean("dark_theme", false);
-        if (newDarkTheme != isCurrentDarkTheme) {
+        SharedPreferences prefs = KeyboardUtils.getSafePrefs(this);
+        if (prefs.getBoolean("dark_theme", false) != isCurrentDarkTheme) {
             setInputView(onCreateInputView());
         }
-
         super.onStartInputView(info, restarting);
 
-        if (layoutManager == null || feedbackManager == null || touchHandler == null) {
-            return;
-        }
-
-        InputConnection ic = getCurrentInputConnection();
+        if (layoutManager == null || feedbackManager == null || touchHandler == null) return;
 
         feedbackManager.loadSettings(prefs);
         touchHandler.loadSettings(prefs);
         layoutManager.initKeyboards(prefs);
-        useSmartEcho = prefs.getBoolean("smart_echo", false);
         autoCapsEnabled = prefs.getBoolean("auto_caps", true);
-        useMmPhonetic = prefs.getBoolean("use_phonetic_sounds", true);
-        useShanPhonetic = prefs.getBoolean("use_shan_phonetic_sounds", true);
 
-        if (accessibilityHelper != null) {
-            accessibilityHelper.loadHapticSettings(prefs);
-            accessibilityHelper.setPhoneticEnabled(useMmPhonetic, useShanPhonetic);
+        if (echoController != null) echoController.loadSettings(prefs);
+        if (accessibilityHelper != null && echoController != null) {
+            accessibilityHelper.setPhoneticEnabled(
+                    echoController.isMmPhoneticEnabled(), echoController.isShanPhoneticEnabled());
         }
-        if (phoneticManager != null) {
-            phoneticManager.setLanguageId(layoutManager.currentLanguageId);
-        }
+        if (labelManager != null) labelManager.setLanguageId(layoutManager.currentLanguageId);
 
         if (!restarting) {
             layoutManager.isCaps = false;
@@ -356,230 +218,114 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             layoutManager.isSymbols = false;
             layoutManager.isEmoji = false;
             manualShiftOverride = false;
-            if (inputLogic != null) inputLogic.resetPreVowelState();
-            hideCandidatesImmediately();
+            if (textProcessor != null) textProcessor.resetPreVowelState();
+            if (candidateController != null) candidateController.hideImmediately();
         }
-        syncShadowFromIc(ic);
+        if (echoController != null) echoController.syncShadowFromIc(getCurrentInputConnection());
 
         layoutManager.updateEditorInfo(info);
         layoutManager.determineKeyboardForInputType();
         updateShiftState(true);
     }
 
-    private void syncShadowFromIc(InputConnection ic) {
-        shadowLine.setLength(0);
-        currentWord.setLength(0);
-        if (ic == null) {
-            shadowNeedsResync = false;
-            return;
-        }
-        CharSequence before = ic.getTextBeforeCursor(SHADOW_MAX_LEN, 0);
-        if (before != null && before.length() > 0) {
-            String s = before.toString();
-            int lastNewLine = s.lastIndexOf('\n');
-            String line = (lastNewLine != -1) ? s.substring(lastNewLine + 1) : s;
-            shadowLine.append(line);
-            extractCurrentWordFromShadow();
-        }
-        shadowNeedsResync = false;
-    }
-
-    private void appendToShadow(CharSequence text) {
-        if (text == null || text.length() == 0) return;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c == '\n') {
-                shadowLine.setLength(0);
-                currentWord.setLength(0);
-            } else {
-                shadowLine.append(c);
-                if (isWordBoundary(c)) {
-                    currentWord.setLength(0);
-                } else {
-                    currentWord.append(c);
-                }
-            }
-        }
-        trimShadowIfNeeded();
-    }
-
-    private void trimShadowIfNeeded() {
-        if (shadowLine.length() > SHADOW_MAX_LEN) {
-            shadowLine.delete(0, shadowLine.length() - SHADOW_MAX_LEN);
-        }
-    }
-
-    private void extractCurrentWordFromShadow() {
-        currentWord.setLength(0);
-        int len = shadowLine.length();
-        int start = len;
-        while (start > 0 && !isWordBoundary(shadowLine.charAt(start - 1))) {
-            start--;
-        }
-        if (start < len) {
-            currentWord.append(shadowLine, start, len);
-        }
-    }
-
-    private static boolean isWordBoundary(char c) {
-        return Character.isWhitespace(c) || c == '\u104A' || c == '\u104B';
-    }
-
-    private static String stripZwsp(String text) {
-        if (text == null || text.isEmpty()) return "";
-        return text.replace(String.valueOf(ZWSP), "");
-    }
-
-    private String formatEchoTextForChar(String raw) {
-        String clean = stripZwsp(raw);
-        if (clean.isEmpty()) return "";
-        if (" ".equals(clean)) return "Space";
-        if ("\n".equals(clean)) return "New line";
-        if ("\t".equals(clean)) return "Tab";
-        if (clean.length() == 1 && phoneticManager != null && layoutManager != null) {
-            boolean checkPhonetic = (layoutManager.currentLanguageId == 1 && useMmPhonetic)
-                    || (layoutManager.currentLanguageId == 2 && useShanPhonetic);
-            if (checkPhonetic) {
-                String phonetic = phoneticManager.getPronunciation(clean.charAt(0));
-                if (phonetic != null && !phonetic.isEmpty()) {
-                    return phonetic;
-                }
-            }
-        }
-        return clean;
-    }
-
-    private static String extractDeletedDiff(CharSequence beforeCustom, CharSequence afterCustom) {
-        String beforeStr = stripZwsp(beforeCustom != null ? beforeCustom.toString() : "");
-        if (beforeStr.isEmpty()) return "";
-        String afterStr = stripZwsp(afterCustom != null ? afterCustom.toString() : "");
-        if (afterStr.isEmpty()) return beforeStr;
-
-        for (int k = beforeStr.length() - 1; k >= 1; k--) {
-            String prefix = beforeStr.substring(0, k);
-            if (afterStr.endsWith(prefix)) {
-                return beforeStr.substring(k);
-            }
-        }
-        return beforeStr.equals(afterStr) ? "" : beforeStr.substring(beforeStr.length() - 1);
-    }
-
-    private void scheduleSmartEchoFromEditBox(final String fallbackText) {
-        if (!useSmartEcho) return;
-        cancelPendingSpeechTasks();
-        pendingSmartEchoTask = () -> {
-            pendingSmartEchoTask = null;
-            if (!useSmartEcho) return;
-            InputConnection curIc = getCurrentInputConnection();
-            if (curIc == null) return;
-            syncShadowFromIc(curIc);
-            String word = stripZwsp(currentWord.toString()).trim();
-            if (!word.isEmpty()) {
-                dispatchAnnouncement(word);
-            } else if (fallbackText != null && !fallbackText.isEmpty()) {
-                String cleanFallback = stripZwsp(fallbackText);
-                if (!cleanFallback.isEmpty()) {
-                    CharSequence tail = curIc.getTextBeforeCursor(cleanFallback.length() + 4, 0);
-                    String cleanTail = stripZwsp(tail != null ? tail.toString() : "");
-                    if (cleanTail.endsWith(cleanFallback)) {
-                        dispatchAnnouncement(formatEchoTextForChar(cleanFallback));
-                    }
-                }
-            }
-        };
-        handler.postDelayed(pendingSmartEchoTask, SMART_ECHO_DELAY_MS);
-    }
-
-    private void hideCandidatesImmediately() {
-        handler.removeCallbacks(pendingCandidateUpdate);
-        for (TextView tv : candidateViews) {
-            if (tv.getVisibility() != View.INVISIBLE) {
-                tv.setVisibility(View.INVISIBLE);
-            }
-            if (tv.getTag() != null) {
-                tv.setText("");
-                tv.setTag(null);
-            }
-            tv.setClickable(false);
-            tv.setFocusable(false);
-            tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        }
-    }
-
-    private boolean isNativeTalkBackText(String text) {
-        if (text == null || text.trim().isEmpty()) return true;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if ((c >= '\u1000' && c <= '\u109F') ||
-                (c >= '\uAA60' && c <= '\uAA7F') ||
-                (c >= '\uA9E0' && c <= '\uA9FF')) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private void silenceTalkBack() {
-        if (accessibilityManager != null && accessibilityManager.isEnabled()) {
-            accessibilityManager.interrupt();
-        }
+    private void cancelActiveInputs() {
+        if (echoController != null) echoController.cancelPendingSpeechTasks();
+        if (shanVoiceInput != null) shanVoiceInput.cancel();
+        if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
+        if (systemVoiceInput != null) systemVoiceInput.stopIfActive();
     }
 
     int prepareShanVoiceCapture() {
-        cancelPendingSpeechTasks();
-        stopSpeech();
-        if (accessibilityManager != null && accessibilityManager.isEnabled()) {
-            accessibilityManager.interrupt();
-            return 225;
-        }
-        return 0;
+        return echoController != null ? echoController.prepareVoiceCapture() : 0;
     }
 
-    boolean handleKeyboardHover(android.view.MotionEvent event) {
+    void silenceTalkBack() {
+        if (echoController != null) echoController.silenceTalkBack();
+    }
+
+    void playVoiceHaptic() {
+        if (feedbackManager != null) feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
+    }
+
+    boolean handleKeyboardHover(MotionEvent event) {
         if (accessibilityHelper != null) accessibilityHelper.handleHoverEvent(event);
         if (touchHandler != null) touchHandler.handleHover(event);
         return true;
     }
 
-    void onShanVoiceStateChanged() {
+    public void stopSpeech() {
+        if (echoController != null) echoController.stopSpeech();
     }
 
-    public void stopSpeech() {
-        handler.removeCallbacks(silenceTalkBackTask);
-        lastShanText = "";
-        lastShanTime = 0;
-        if (isShanTtsSpeaking && shanTts != null) {
-            isShanTtsSpeaking = false;
-            try { shanTts.stop(); } catch (Exception ignored) { }
-        }
+    public void announceText(String text) {
+        if (echoController != null) echoController.announceText(text);
+    }
+
+    SaiNawLabelManager getLabelManager() {
+        return labelManager;
+    }
+
+    SaiNawEchoController getEchoController() {
+        return echoController;
+    }
+
+    int getCurrentLanguageId() {
+        return layoutManager != null ? layoutManager.currentLanguageId : 0;
+    }
+
+    public KeyboardView getKeyboardView() {
+        return keyboardView;
+    }
+
+    public int getResId(String name) {
+        return getResources().getIdentifier(name, "xml", getPackageName());
+    }
+
+    boolean isVoicePathPending() {
+        return (systemVoiceInput != null && systemVoiceInput.isPending())
+                || (shanVoiceInput != null && shanVoiceInput.isCapturePending())
+                || (myanmarOfflineVoiceInput != null && myanmarOfflineVoiceInput.isCapturePending());
+    }
+
+    private String currentLanguageName() {
+        if (layoutManager == null) return "English";
+        if (layoutManager.currentLanguageId == 1) return "Myanmar";
+        return layoutManager.currentLanguageId == 2 ? "Shan" : "English";
+    }
+
+    private static int emojiPageForCode(int code) {
+        if (code == -102) return 2;
+        if (code == -104) return 3;
+        if (code == -105) return 4;
+        return 1;
+    }
+
+    private void resetModeToAlphabet() {
+        layoutManager.isSymbols = false;
+        layoutManager.isEmoji = false;
+        layoutManager.isCaps = false;
+        layoutManager.isCapsLocked = false;
     }
 
     public void handleInput(int primaryCode, Keyboard.Key key) {
         stopSpeech();
-
         if (layoutManager == null || feedbackManager == null) return;
         if (primaryCode != -10 && myanmarOfflineVoiceInput != null && myanmarOfflineVoiceInput.isActive()) {
             myanmarOfflineVoiceInput.cancelForInputLoss();
         }
+        if (primaryCode != -10) feedbackManager.playSound(primaryCode);
 
-        if (primaryCode != -10) {
-            feedbackManager.playSound(primaryCode);
-        }
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
 
-        boolean effectiveSmartEcho = useSmartEcho;
-
         if (key != null && key.text != null) {
             ic.commitText(key.text, 1);
-            if (inputLogic != null) inputLogic.resetPreVowelState();
-            if (!shadowNeedsResync) {
-                appendToShadow(key.text);
+            if (textProcessor != null) textProcessor.resetPreVowelState();
+            if (echoController != null) {
+                echoController.appendIfSynced(key.text);
+                echoController.scheduleSmartEchoFromEditBox(key.text.toString());
             }
-            if (effectiveSmartEcho) {
-                scheduleSmartEchoFromEditBox(key.text.toString());
-            }
-            triggerCandidateUpdate(160);
+            if (candidateController != null) candidateController.triggerUpdate(160);
             if (!layoutManager.isSymbols && !layoutManager.isEmoji && layoutManager.isCaps && !layoutManager.isCapsLocked) {
                 layoutManager.isCaps = false;
                 layoutManager.updateKeyboardLayout();
@@ -592,87 +338,32 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         try {
             switch (primaryCode) {
                 case -5:
-                    manualShiftOverride = false;
-                    cancelPendingSpeechTasks();
-                    if (inputLogic != null) inputLogic.onCursorOrContextChanged();
-                    boolean deletedSelection = false;
-                    CharSequence selectedText = ic.getSelectedText(0);
-                    if (selectedText != null && selectedText.length() > 0) {
-                        ic.commitText("", 1);
-                        hasTextSelection = false;
-                        syncShadowFromIc(ic);
-                        deletedSelection = true;
-                        if (effectiveSmartEcho) announceTextDelayed("Deleted selected text", SMART_ECHO_DELAY_MS);
-                    }
-
-                    if (!deletedSelection) {
-                        CharSequence beforeCustom = effectiveSmartEcho ? ic.getTextBeforeCursor(16, 0) : null;
-                        if (!textProcessor.handleCustomBackspace(ic)) {
-                            String deletedStr = "";
-                            CharSequence beforeDel = ic.getTextBeforeCursor(2, 0);
-                            if (beforeDel != null && beforeDel.length() > 0) {
-                                if (beforeDel.charAt(beforeDel.length() - 1) == ZWSP) {
-                                    ic.deleteSurroundingText(1, 0);
-                                    beforeDel = ic.getTextBeforeCursor(2, 0);
-                                }
-                                if (beforeDel != null && beforeDel.length() > 0) {
-                                    int len = beforeDel.length();
-                                    int delCount = 1;
-                                    if (len >= 2 && Character.isLowSurrogate(beforeDel.charAt(len - 1))
-                                            && Character.isHighSurrogate(beforeDel.charAt(len - 2))) {
-                                        delCount = 2;
-                                    }
-                                    deletedStr = beforeDel.subSequence(len - delCount, len).toString();
-                                    ic.deleteSurroundingText(delCount, 0);
-                                }
-                            }
-
-                            syncShadowFromIc(ic);
-
-                            if (effectiveSmartEcho) {
-                                if (!deletedStr.isEmpty()) {
-                                    announceTextDelayed("Deleted " + formatEchoTextForChar(deletedStr), SMART_ECHO_DELAY_MS);
-                                } else {
-                                    announceTextDelayed("Delete", SMART_ECHO_DELAY_MS);
-                                }
-                            }
-                        } else {
-                            CharSequence afterCustom = effectiveSmartEcho ? ic.getTextBeforeCursor(16, 0) : null;
-                            syncShadowFromIc(ic);
-                            if (effectiveSmartEcho) {
-                                String customDeleted = extractDeletedDiff(beforeCustom, afterCustom);
-                                if (!customDeleted.isEmpty()) {
-                                    announceTextDelayed("Deleted " + formatEchoTextForChar(customDeleted), SMART_ECHO_DELAY_MS);
-                                } else {
-                                    announceTextDelayed("Deleted", SMART_ECHO_DELAY_MS);
-                                }
-                            }
-                        }
-                    }
-
-                    triggerCandidateUpdate(160);
+                    handleBackspace(ic);
                     break;
 
                 case -10:
                     manualShiftOverride = false;
-                    cancelPendingSpeechTasks();
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
                     startVoiceInput();
                     break;
 
                 case -1:
-                    cancelPendingSpeechTasks();
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
                     if (layoutManager.isSymbols) {
                         layoutManager.isCaps = !layoutManager.isCaps;
-                        if (effectiveSmartEcho) announceTextDelayed(layoutManager.isCaps ? "More Symbols" : "Symbols", SMART_ECHO_DELAY_MS);
+                        if (echoController != null) {
+                            echoController.echoDelayed(layoutManager.isCaps ? "More Symbols" : "Symbols");
+                        }
                     } else {
                         manualShiftOverride = true;
                         if (layoutManager.isCapsLocked) {
                             layoutManager.isCapsLocked = false;
                             layoutManager.isCaps = false;
-                            if (effectiveSmartEcho) announceTextDelayed("Shift Off", SMART_ECHO_DELAY_MS);
                         } else {
                             layoutManager.isCaps = !layoutManager.isCaps;
-                            if (effectiveSmartEcho) announceTextDelayed(layoutManager.isCaps ? "Shift On" : "Shift Off", SMART_ECHO_DELAY_MS);
+                        }
+                        if (echoController != null) {
+                            echoController.echoDelayed(layoutManager.isCaps ? "Shift On" : "Shift Off");
                         }
                     }
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
@@ -680,171 +371,231 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                     break;
 
                 case -2:
-                    cancelPendingSpeechTasks();
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
+                    resetModeToAlphabet();
                     layoutManager.isSymbols = true;
-                    layoutManager.isEmoji = false;
-                    layoutManager.isCaps = false;
-                    layoutManager.isCapsLocked = false;
                     manualShiftOverride = false;
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
                     layoutManager.updateKeyboardLayout();
-                    if (effectiveSmartEcho) announceTextDelayed("Symbols", SMART_ECHO_DELAY_MS);
+                    if (echoController != null) echoController.echoDelayed("Symbols");
                     break;
 
                 case -6:
-                    cancelPendingSpeechTasks();
-                    layoutManager.isSymbols = false;
-                    layoutManager.isEmoji = false;
-                    layoutManager.isCaps = false;
-                    layoutManager.isCapsLocked = false;
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
+                    resetModeToAlphabet();
                     manualShiftOverride = false;
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
                     layoutManager.updateKeyboardLayout();
-                    if (effectiveSmartEcho) announceTextDelayed(layoutManager.currentLanguageId == 1 ? "Myanmar" : (layoutManager.currentLanguageId == 2 ? "Shan" : "English"), SMART_ECHO_DELAY_MS);
+                    if (echoController != null) echoController.echoDelayed(currentLanguageName());
                     break;
 
                 case KEYCODE_EMOJI:
-                    cancelPendingSpeechTasks();
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
+                    resetModeToAlphabet();
                     layoutManager.isEmoji = true;
-                    layoutManager.isSymbols = false;
-                    layoutManager.isCaps = false;
-                    layoutManager.isCapsLocked = false;
                     layoutManager.currentEmojiPage = 1;
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
                     layoutManager.updateKeyboardLayout();
-                    if (effectiveSmartEcho) announceTextDelayed("Emoji", SMART_ECHO_DELAY_MS);
+                    if (echoController != null) echoController.echoDelayed("Emoji");
                     break;
 
                 case -102:
-                    layoutManager.currentEmojiPage = 2;
-                    feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                    layoutManager.updateKeyboardLayout();
-                    break;
-
                 case -103:
-                    layoutManager.currentEmojiPage = 1;
-                    feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                    layoutManager.updateKeyboardLayout();
-                    break;
-
                 case -104:
-                    layoutManager.currentEmojiPage = 3;
-                    feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                    layoutManager.updateKeyboardLayout();
-                    break;
-
                 case -105:
-                    layoutManager.currentEmojiPage = 4;
+                    layoutManager.currentEmojiPage = emojiPageForCode(primaryCode);
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
                     layoutManager.updateKeyboardLayout();
                     break;
 
                 case -101:
                     manualShiftOverride = false;
-                    cancelPendingSpeechTasks();
-                    stopSpeechListeningIfActive();
-                    if (inputLogic != null) inputLogic.resetPreVowelState();
+                    if (echoController != null) echoController.cancelPendingSpeechTasks();
+                    if (systemVoiceInput != null) systemVoiceInput.stopIfActive();
+                    if (textProcessor != null) textProcessor.resetPreVowelState();
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
                     layoutManager.changeLanguage();
                     if (touchHandler != null) touchHandler.reset();
-                    if (phoneticManager != null) phoneticManager.setLanguageId(layoutManager.currentLanguageId);
-                    if (effectiveSmartEcho) announceTextDelayed(layoutManager.currentLanguageId == 1 ? "Myanmar" : (layoutManager.currentLanguageId == 2 ? "Shan" : "English"), SMART_ECHO_DELAY_MS);
+                    if (labelManager != null) labelManager.setLanguageId(layoutManager.currentLanguageId);
+                    if (echoController != null) echoController.echoDelayed(currentLanguageName());
                     break;
 
                 case -4:
-                    manualShiftOverride = false;
-                    cancelPendingSpeechTasks();
-                    if (inputLogic != null) inputLogic.resetPreVowelState();
-                    feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                    if (effectiveSmartEcho || shadowNeedsResync) {
-                        syncShadowFromIc(ic);
-                    }
-                    EditorInfo editorInfo = getCurrentInputEditorInfo();
-                    boolean isMultiLine = editorInfo != null && (editorInfo.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
-                    if (editorInfo != null && !isMultiLine && (editorInfo.imeOptions & EditorInfo.IME_MASK_ACTION) != EditorInfo.IME_ACTION_NONE) {
-                        sendDefaultEditorAction(true);
-                    } else {
-                        ic.commitText("\n", 1);
-                    }
-                    if (effectiveSmartEcho) {
-                        announceTextDelayed(SaiNawLayoutManager.getEnterKeyLabel(editorInfo), SMART_ECHO_DELAY_MS);
-                    }
-                    saveWordAndReset();
-                    shadowLine.setLength(0);
-                    shadowNeedsResync = true;
-
-                    if (layoutManager.isSymbols || layoutManager.isEmoji) {
-                        layoutManager.isSymbols = false;
-                        layoutManager.isEmoji = false;
-                        layoutManager.isCaps = false;
-                        layoutManager.updateKeyboardLayout();
-                    }
+                    handleEnter(ic);
                     break;
 
                 case 32:
-                    manualShiftOverride = false;
-                    cancelPendingSpeechTasks();
-                    if (inputLogic != null) inputLogic.resetPreVowelState();
-                    if (effectiveSmartEcho || shadowNeedsResync) {
-                        syncShadowFromIc(ic);
-                    }
-                    String wordBeforeSpace = currentWord.length() > 0 ? stripZwsp(currentWord.toString()).trim() : null;
-                    ic.commitText(" ", 1);
-                    appendToShadow(" ");
-                    if (effectiveSmartEcho) {
-                        if (wordBeforeSpace != null && !wordBeforeSpace.isEmpty()) announceTextDelayed(wordBeforeSpace, SMART_ECHO_DELAY_MS);
-                        else announceTextDelayed("Space", SMART_ECHO_DELAY_MS);
-                    }
-                    saveWordAndReset(wordBeforeSpace);
-
-                    if (layoutManager.isSymbols || layoutManager.isEmoji) {
-                        layoutManager.isSymbols = false;
-                        layoutManager.isEmoji = false;
-                        layoutManager.isCaps = false;
-                        layoutManager.updateKeyboardLayout();
-                    }
+                    handleSpace(ic);
                     break;
 
                 default:
-                    manualShiftOverride = false;
-                    boolean wasCaps = layoutManager.isCaps;
-                    boolean customInserted = textProcessor.handleCustomInsert(ic, primaryCode);
-                    boolean reordered = false;
-                    if (!customInserted) {
-                        reordered = inputLogic.processInput(ic, primaryCode, key);
-                    }
-
-                    String committedStr = null;
-                    if (key != null && key.label != null && key.label.length() > 1) {
-                        committedStr = key.label.toString();
-                    } else if (primaryCode >= 32) {
-                        int cp = primaryCode;
-                        if (layoutManager.currentLanguageId == 0 && !layoutManager.isSymbols && !layoutManager.isEmoji
-                                && wasCaps && Character.isLetter(cp)) {
-                            cp = Character.toUpperCase(cp);
-                        }
-                        committedStr = new String(Character.toChars(cp));
-                    }
-
-                    if (!customInserted && !reordered && !shadowNeedsResync && committedStr != null) {
-                        appendToShadow(committedStr);
-                    } else {
-                        shadowNeedsResync = true;
-                    }
-
-                    if (effectiveSmartEcho) {
-                        scheduleSmartEchoFromEditBox(committedStr);
-                    }
-
-                    if (!layoutManager.isSymbols && !layoutManager.isEmoji && layoutManager.isCaps && !layoutManager.isCapsLocked) {
-                        layoutManager.isCaps = false;
-                        layoutManager.updateKeyboardLayout();
-                    }
-                    triggerCandidateUpdate(160);
+                    handleCharacterKey(ic, primaryCode, key);
                     break;
             }
-        } catch (Exception e) { e.printStackTrace(); }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        updateShiftState(false);
+    }
 
+    private void handleBackspace(InputConnection ic) {
+        manualShiftOverride = false;
+        if (echoController != null) echoController.cancelPendingSpeechTasks();
+        if (textProcessor != null) textProcessor.onCursorOrContextChanged();
+
+        CharSequence selectedText = ic.getSelectedText(0);
+        if (selectedText != null && selectedText.length() > 0) {
+            ic.commitText("", 1);
+            hasTextSelection = false;
+            if (echoController != null) {
+                echoController.syncShadowFromIc(ic);
+                echoController.echoDelayed("Deleted selected text");
+            }
+        } else {
+            boolean smartEchoOn = (echoController != null && echoController.isSmartEchoEnabled());
+            CharSequence beforeCustom = smartEchoOn ? ic.getTextBeforeCursor(16, 0) : null;
+            if (!textProcessor.handleCustomBackspace(ic)) {
+                String deletedStr = "";
+                CharSequence beforeDel = ic.getTextBeforeCursor(2, 0);
+                if (beforeDel != null && beforeDel.length() > 0) {
+                    if (beforeDel.charAt(beforeDel.length() - 1) == KeyboardUtils.ZWSP) {
+                        ic.deleteSurroundingText(1, 0);
+                        beforeDel = ic.getTextBeforeCursor(2, 0);
+                    }
+                    if (beforeDel != null && beforeDel.length() > 0) {
+                        int len = beforeDel.length();
+                        int delCount = (len >= 2
+                                && Character.isLowSurrogate(beforeDel.charAt(len - 1))
+                                && Character.isHighSurrogate(beforeDel.charAt(len - 2))) ? 2 : 1;
+                        deletedStr = beforeDel.subSequence(len - delCount, len).toString();
+                        ic.deleteSurroundingText(delCount, 0);
+                    }
+                }
+                if (echoController != null) {
+                    echoController.syncShadowFromIc(ic);
+                    echoController.echoDeletedChar(deletedStr);
+                }
+            } else {
+                CharSequence afterCustom = smartEchoOn ? ic.getTextBeforeCursor(16, 0) : null;
+                if (echoController != null) {
+                    echoController.syncShadowFromIc(ic);
+                    echoController.echoCustomDeleted(beforeCustom, afterCustom);
+                }
+            }
+        }
+        if (candidateController != null) candidateController.triggerUpdate(160);
+    }
+
+    private void handleEnter(InputConnection ic) {
+        manualShiftOverride = false;
+        if (echoController != null) echoController.cancelPendingSpeechTasks();
+        if (textProcessor != null) textProcessor.resetPreVowelState();
+        feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
+        if (echoController != null) echoController.syncIfNeeded(ic);
+
+        EditorInfo editorInfo = getCurrentInputEditorInfo();
+        boolean isMultiLine = editorInfo != null
+                && (editorInfo.inputType & EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+        if (editorInfo != null && !isMultiLine
+                && (editorInfo.imeOptions & EditorInfo.IME_MASK_ACTION) != EditorInfo.IME_ACTION_NONE) {
+            sendDefaultEditorAction(true);
+        } else {
+            ic.commitText("\n", 1);
+        }
+        if (echoController != null) {
+            echoController.echoDelayed(SaiNawLayoutManager.getEnterKeyLabel(editorInfo));
+        }
+        if (candidateController != null) {
+            candidateController.saveWordAndReset(echoController != null ? echoController.getCurrentWordOrNull() : null);
+        } else if (echoController != null) {
+            echoController.clearCurrentWord();
+        }
+        if (echoController != null) echoController.resetShadow(true);
+        returnFromSymbolsOrEmoji();
+    }
+
+    private void handleSpace(InputConnection ic) {
+        manualShiftOverride = false;
+        if (echoController != null) echoController.cancelPendingSpeechTasks();
+        if (textProcessor != null) textProcessor.resetPreVowelState();
+        if (echoController != null) echoController.syncIfNeeded(ic);
+
+        String rawWord = echoController != null ? echoController.getCurrentWordOrNull() : null;
+        String wordBeforeSpace = rawWord != null ? KeyboardUtils.stripZwsp(rawWord).trim() : null;
+        ic.commitText(" ", 1);
+        if (echoController != null) {
+            echoController.appendToShadow(" ");
+            echoController.echoDelayed(wordBeforeSpace != null && !wordBeforeSpace.isEmpty()
+                    ? wordBeforeSpace : "Space");
+        }
+        if (candidateController != null) candidateController.saveWordAndReset(wordBeforeSpace);
+        else if (echoController != null) echoController.clearCurrentWord();
+        returnFromSymbolsOrEmoji();
+    }
+
+    private void handleCharacterKey(InputConnection ic, int primaryCode, Keyboard.Key key) {
+        manualShiftOverride = false;
+        boolean wasCaps = layoutManager.isCaps;
+        boolean customInserted = textProcessor.handleCustomInsert(ic, primaryCode);
+        boolean reordered = !customInserted
+                && textProcessor.processInput(ic, primaryCode, key, layoutManager.isShanOrMyanmar());
+
+        String committedStr = null;
+        if (key != null && key.label != null && key.label.length() > 1) {
+            committedStr = key.label.toString();
+        } else if (primaryCode >= 32) {
+            int cp = primaryCode;
+            if (layoutManager.currentLanguageId == 0 && !layoutManager.isSymbols && !layoutManager.isEmoji
+                    && wasCaps && Character.isLetter(cp)) {
+                cp = Character.toUpperCase(cp);
+            }
+            committedStr = new String(Character.toChars(cp));
+        }
+
+        if (!customInserted && !reordered && committedStr != null) {
+            if (echoController != null) echoController.appendIfSynced(committedStr);
+        } else if (echoController != null) {
+            echoController.markShadowNeedsResync();
+        }
+
+        if (echoController != null) echoController.scheduleSmartEchoFromEditBox(committedStr);
+        if (!layoutManager.isSymbols && !layoutManager.isEmoji && layoutManager.isCaps && !layoutManager.isCapsLocked) {
+            layoutManager.isCaps = false;
+            layoutManager.updateKeyboardLayout();
+        }
+        if (candidateController != null) candidateController.triggerUpdate(160);
+    }
+
+    private void returnFromSymbolsOrEmoji() {
+        if (layoutManager.isSymbols || layoutManager.isEmoji) {
+            layoutManager.isSymbols = false;
+            layoutManager.isEmoji = false;
+            layoutManager.isCaps = false;
+            layoutManager.updateKeyboardLayout();
+        }
+    }
+
+    void applySuggestion(String suggestion) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        if (echoController != null) {
+            echoController.cancelPendingSpeechTasks();
+            echoController.syncShadowFromIc(ic);
+            int curLen = echoController.getCurrentWordLength();
+            if (curLen > 0) {
+                ic.deleteSurroundingText(curLen, 0);
+                echoController.deleteTrailingShadow(curLen);
+            }
+        }
+        ic.commitText(suggestion + " ", 1);
+        if (textProcessor != null) textProcessor.resetPreVowelState();
+        if (echoController != null) {
+            echoController.appendToShadow(suggestion + " ");
+            echoController.echoDelayed(suggestion);
+        }
+    }
+
+    void refreshShiftState() {
         updateShiftState(false);
     }
 
@@ -854,8 +605,8 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         if (layoutManager.isCapsLocked || manualShiftOverride || !autoCapsEnabled) return;
 
         boolean shouldBeCaps;
-        if (!allowIpc && !shadowNeedsResync) {
-            shouldBeCaps = computeCapsFromShadow();
+        if (!allowIpc && echoController != null && !echoController.isShadowNeedsResync()) {
+            shouldBeCaps = echoController.computeCapsFromShadow();
         } else if (allowIpc) {
             InputConnection ic = getCurrentInputConnection();
             EditorInfo ei = getCurrentInputEditorInfo();
@@ -871,34 +622,47 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         }
     }
 
-    private boolean computeCapsFromShadow() {
-        int len = shadowLine.length();
-        if (len == 0) return true;
-        int i = len - 1;
-        boolean sawSpace = false;
-        while (i >= 0 && shadowLine.charAt(i) == ' ') {
-            sawSpace = true;
-            i--;
+    private void startVoiceInput() {
+        if (echoController != null) {
+            echoController.cancelPendingSpeechTasks();
+            echoController.stopSpeech();
+            echoController.silenceTalkBack();
         }
-        if (i < 0) return true;
-        char lastNonSpace = shadowLine.charAt(i);
-        return sawSpace && (lastNonSpace == '.' || lastNonSpace == '!' || lastNonSpace == '?');
+
+        if (layoutManager != null && layoutManager.currentLanguageId == 2) {
+            if (canUseShanVoice() && shanVoiceInput != null) shanVoiceInput.toggle();
+            return;
+        }
+        if (layoutManager != null && layoutManager.currentLanguageId == 1 && canUseMyanmarOfflineVoice()) {
+            if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.toggle();
+            return;
+        }
+        if (systemVoiceInput != null) systemVoiceInput.toggle();
     }
 
-    public KeyboardView getKeyboardView() { return keyboardView; }
+    private void onTranscriptCommitted(String committed) {
+        if (textProcessor != null) textProcessor.resetPreVowelState();
+        if (echoController != null) {
+            echoController.appendToShadow(committed);
+            echoController.clearCurrentWord();
+        }
+        if (candidateController != null) candidateController.hideImmediately();
+        updateShiftState(false);
+    }
+
+    void commitSystemVoiceTranscript(String committed) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null && committed != null && !committed.isEmpty() && ic.commitText(committed, 1)) {
+            onTranscriptCommitted(committed);
+        }
+    }
 
     boolean commitShanTranscript(String text) {
         InputConnection ic = getCurrentInputConnection();
         if (!canUseShanVoice() || ic == null || text == null || text.trim().isEmpty()) return false;
         ic.finishComposingText();
         boolean inserted = ic.commitText(text, 1);
-        if (inserted) {
-            if (inputLogic != null) inputLogic.resetPreVowelState();
-            appendToShadow(text);
-            currentWord.setLength(0);
-            hideCandidatesImmediately();
-            updateShiftState(false);
-        }
+        if (inserted) onTranscriptCommitted(text);
         return inserted;
     }
 
@@ -909,67 +673,53 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
                     current == layoutManager.shanKeyboard || current == layoutManager.shanShiftKeyboard);
         }
         if (accessibilityHelper != null && layoutManager != null) {
-            accessibilityHelper.setKeyboard(layoutManager.getCurrentKeyboard(), layoutManager.currentLanguageId, layoutManager.isCaps);
+            accessibilityHelper.setKeyboard(layoutManager.getCurrentKeyboard(),
+                    layoutManager.currentLanguageId, layoutManager.isCaps);
         }
         if (shanVoiceInput != null && layoutManager != null) {
-            if (voiceLanguageId != layoutManager.currentLanguageId) {
-                shanVoiceInput.cancel();
-            }
+            if (voiceLanguageId != layoutManager.currentLanguageId) shanVoiceInput.cancel();
             voiceLanguageId = layoutManager.currentLanguageId;
             shanVoiceInput.setLanguageCode("shn");
             shanVoiceInput.setAvailable(canUseShanVoice());
         }
     }
 
+    private boolean canUseVoiceForLanguage(int langId) {
+        return KeyboardUtils.isUserUnlocked(this)
+                && layoutManager != null
+                && layoutManager.currentLanguageId == langId
+                && !layoutManager.isSymbols
+                && !layoutManager.isEmoji
+                && KeyboardUtils.isPlainTextEditor(getCurrentInputEditorInfo());
+    }
+
     private boolean canUseShanVoice() {
-        if (!isUserUnlocked() || layoutManager == null || layoutManager.currentLanguageId != 2
-                || layoutManager.isSymbols || layoutManager.isEmoji) return false;
-        EditorInfo info = getCurrentInputEditorInfo();
-        if (info == null) return false;
-        int kind = info.inputType & android.text.InputType.TYPE_MASK_CLASS;
-        int variation = info.inputType & android.text.InputType.TYPE_MASK_VARIATION;
-        if (kind != android.text.InputType.TYPE_CLASS_TEXT) return false;
-        return variation != android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            && variation != android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            && variation != android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        return canUseVoiceForLanguage(2);
     }
 
     boolean canUseMyanmarOfflineVoice() {
-        if (!isUserUnlocked() || layoutManager == null || layoutManager.currentLanguageId != 1
-                || layoutManager.isSymbols || layoutManager.isEmoji
-                || !getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE)
-                        .getBoolean("myanmar_offline_enabled", false)) return false;
-        EditorInfo info = getCurrentInputEditorInfo();
-        if (info == null) return false;
-        int kind = info.inputType & android.text.InputType.TYPE_MASK_CLASS;
-        int variation = info.inputType & android.text.InputType.TYPE_MASK_VARIATION;
-        if (kind != android.text.InputType.TYPE_CLASS_TEXT) return false;
-        return variation != android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                && variation != android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                && variation != android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        return canUseVoiceForLanguage(1)
+                && KeyboardUtils.getSafePrefs(this).getBoolean("myanmar_offline_enabled", false);
     }
 
     int getMyanmarOfflineThreadCount() {
-        return Math.max(1, Math.min(4, getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE)
+        return Math.max(1, Math.min(4, KeyboardUtils.getSafePrefs(this)
                 .getInt("myanmar_offline_threads", MyanmarOfflineRuntime.DEFAULT_THREADS)));
     }
 
     String getMyanmarOfflineThreadTimings() {
-        return getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE)
+        return KeyboardUtils.getSafePrefs(this)
                 .getString("myanmar_offline_thread_timings", "not run");
     }
 
     void announceMyanmarOfflineStatus(String status) {
         String message = status == null || status.trim().isEmpty() ? "Offline Myanmar status unavailable." : status;
-        handler.post(() -> {
-            android.util.Log.i(MyanmarOfflineRuntime.TAG, "stage=status message=" + message);
-        });
+        handler.post(() -> Log.i(MyanmarOfflineRuntime.TAG, "stage=status message=" + message));
     }
 
     void saveMyanmarOfflineSummary(String summary) {
         String value = summary == null || summary.trim().isEmpty() ? "No model run recorded." : summary;
-        getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE).edit()
-                .putString("myanmar_offline_last_summary", value).apply();
+        KeyboardUtils.getSafePrefs(this).edit().putString("myanmar_offline_last_summary", value).apply();
     }
 
     interface OfflineCommitCallback {
@@ -987,655 +737,46 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
             String normalized = Normalizer.normalize(text.trim(), Normalizer.Form.NFC);
             String committed = normalized + " ";
             ic.finishComposingText();
-            boolean inserted = ic.commitText(committed, 1);
-            if (!inserted) {
+            if (!ic.commitText(committed, 1)) {
                 announceMyanmarOfflineStatus("Canceled / Input lost");
                 if (callback != null) callback.onComplete(false, 0);
                 return;
             }
-            if (inputLogic != null) inputLogic.resetPreVowelState();
-            appendToShadow(committed);
-            currentWord.setLength(0);
-            hideCandidatesImmediately();
-            updateShiftState(false);
+            onTranscriptCommitted(committed);
             int characterCount = normalized.codePointCount(0, normalized.length());
             announceMyanmarOfflineStatus("Done (" + characterCount + " chars)");
-            android.util.Log.i(MyanmarOfflineRuntime.TAG, "stage=commit_complete chars=" + characterCount);
+            Log.i(MyanmarOfflineRuntime.TAG, "stage=commit_complete chars=" + characterCount);
             if (callback != null) callback.onComplete(true, characterCount);
         });
     }
 
-    public int getResId(String name) { return getResources().getIdentifier(name, "xml", getPackageName()); }
-
-    public void announceText(String text) {
-        announceTextDelayed(text, 0L);
-    }
-
-    // Kept so ShanVoiceInput compiles unchanged; TalkBack already reads committed text
-    // via TYPE_VIEW_TEXT_CHANGED, so a second announcement cuts off the first word.
-    void announceVoiceTranscript(String text) {
-    }
-
-    private boolean isVoicePathPending() {
-        return pendingVoiceStartTask != null || isListening || isSpeechReady
-                || (shanVoiceInput != null && shanVoiceInput.isCapturePending())
-                || (myanmarOfflineVoiceInput != null && myanmarOfflineVoiceInput.isCapturePending());
-    }
-
-    private void announceTextDelayed(String text, long delayMs) {
-        if (text == null || isVoicePathPending()) return;
-        final String cleanText = stripZwsp(text).trim();
-        if (cleanText.isEmpty()) return;
-
-        if (pendingAnnouncementTask != null) {
-            handler.removeCallbacks(pendingAnnouncementTask);
-            pendingAnnouncementTask = null;
-        }
-
-        if (delayMs <= 0L) {
-            dispatchAnnouncement(cleanText);
-        } else {
-            pendingAnnouncementTask = () -> {
-                pendingAnnouncementTask = null;
-                dispatchAnnouncement(cleanText);
-            };
-            handler.postDelayed(pendingAnnouncementTask, delayMs);
-        }
-    }
-
-    private void dispatchAnnouncement(String text) {
-        if (text == null || text.isEmpty()) return;
-        if (isVoicePathPending()) return;
-
-        if (layoutManager != null && layoutManager.currentLanguageId == 2 && useShanPhonetic && !isNativeTalkBackText(text)) {
-            long now = System.currentTimeMillis();
-            if (text.equals(lastShanText) && (now - lastShanTime < 80)) {
-                return;
-            }
-            if (shanTts != null) {
-                Bundle params = new Bundle();
-                params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ACCESSIBILITY);
-                int speakResult = shanTts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "shan_tts_utterance");
-                if (speakResult == TextToSpeech.SUCCESS) {
-                    silenceTalkBack();
-                    handler.removeCallbacks(silenceTalkBackTask);
-                    handler.postDelayed(silenceTalkBackTask, 15);
-                    handler.postDelayed(silenceTalkBackTask, 40);
-                    isShanTtsSpeaking = true;
-                    lastShanText = text;
-                    lastShanTime = now;
-                    return;
-                }
-                isShanTtsSpeaking = false;
-            }
-        }
-
-        handler.removeCallbacks(silenceTalkBackTask);
-
-        if (accessibilityManager != null && accessibilityManager.isEnabled()) {
-            if (keyboardView != null && keyboardView.getParent() != null) {
-                keyboardView.announceForAccessibility(text);
-            } else {
-                AccessibilityEvent event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_ANNOUNCEMENT);
-                event.setPackageName(getPackageName());
-                event.setClassName(SaiNawKeyboardService.class.getName());
-                event.getText().add(text);
-                accessibilityManager.sendAccessibilityEvent(event);
-            }
-        }
-    }
-
-    private Context getSafeContext() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !isUserUnlocked()) return createDeviceProtectedStorageContext();
-        return this;
-    }
-
-    private boolean isUserUnlocked() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            UserManager um = (UserManager) getSystemService(Context.USER_SERVICE);
-            return um != null && um.isUserUnlocked();
-        }
-        return true;
-    }
-
-    private void triggerCandidateUpdate(long delayMillis) {
-        handler.removeCallbacks(pendingCandidateUpdate);
-        if (!shadowNeedsResync && currentWord.length() == 0) {
-            hideCandidatesImmediately();
-            return;
-        }
-        handler.postDelayed(pendingCandidateUpdate, delayMillis);
-    }
-
-    private void saveWordAndReset() {
-        saveWordAndReset(currentWord.length() > 0 ? currentWord.toString() : null);
-    }
-
-    private void saveWordAndReset(String wordToSave) {
-        if (wordToSave != null && !wordToSave.isEmpty() && isUserUnlocked()) {
-            dbExecutor.execute(() -> {
-                SuggestionDB db = suggestionDB;
-                if (db == null) {
-                    db = SuggestionDB.getInstance(SaiNawKeyboardService.this);
-                    suggestionDB = db;
-                }
-                db.saveWord(textProcessor.normalizeText(wordToSave));
-            });
-        }
-        currentWord.setLength(0);
-        hideCandidatesImmediately();
-    }
-
-    private void performCandidateSearch() {
-        if (shadowNeedsResync) {
-            syncShadowFromIc(getCurrentInputConnection());
-        }
-        final String queryWord = currentWord.toString();
-        if (queryWord.isEmpty() || !isUserUnlocked()) {
-            hideCandidatesImmediately();
-            return;
-        }
-        dbExecutor.execute(() -> {
-            SuggestionDB db = suggestionDB;
-            if (db == null) {
-                db = SuggestionDB.getInstance(SaiNawKeyboardService.this);
-                suggestionDB = db;
-            }
-            final List<String> suggestions = db.getSuggestions(queryWord);
-            handler.post(() -> {
-                if (!currentWord.toString().equals(queryWord)) return;
-                for (int i = 0; i < candidateViews.size(); i++) {
-                    TextView tv = candidateViews.get(i);
-                    if (i < suggestions.size()) {
-                        String word = suggestions.get(i);
-                        if (!word.equals(tv.getTag())) {
-                            tv.setText(word);
-                            tv.setTag(word);
-                        }
-                        if (tv.getVisibility() != View.VISIBLE) {
-                            tv.setVisibility(View.VISIBLE);
-                        }
-                        tv.setClickable(true);
-                        tv.setFocusable(true);
-                        tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-                    } else {
-                        if (tv.getVisibility() != View.INVISIBLE) {
-                            tv.setVisibility(View.INVISIBLE);
-                        }
-                        if (tv.getTag() != null) {
-                            tv.setText("");
-                            tv.setTag(null);
-                        }
-                        tv.setClickable(false);
-                        tv.setFocusable(false);
-                        tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    }
-                }
-            });
-        });
-    }
-
-    private void pickSuggestion(String suggestion) {
-        InputConnection ic = getCurrentInputConnection();
-        if (ic != null) {
-            cancelPendingSpeechTasks();
-            syncShadowFromIc(ic);
-            int curLen = currentWord.length();
-            if (curLen > 0) {
-                ic.deleteSurroundingText(curLen, 0);
-                if (shadowLine.length() >= curLen) {
-                    shadowLine.delete(shadowLine.length() - curLen, shadowLine.length());
-                }
-            }
-            ic.commitText(suggestion + " ", 1);
-            if (inputLogic != null) inputLogic.resetPreVowelState();
-            appendToShadow(suggestion + " ");
-            if (useSmartEcho) {
-                announceTextDelayed(suggestion, SMART_ECHO_DELAY_MS);
-            }
-        }
-        if (isUserUnlocked()) {
-            dbExecutor.execute(() -> {
-                SuggestionDB db = suggestionDB;
-                if (db == null) {
-                    db = SuggestionDB.getInstance(SaiNawKeyboardService.this);
-                    suggestionDB = db;
-                }
-                db.saveWord(suggestion);
-            });
-        }
-        currentWord.setLength(0);
-        hideCandidatesImmediately();
-        updateShiftState(false);
-    }
-
-    private void cancelVoiceTimers() {
-        if (pendingVoiceStartTask != null) {
-            handler.removeCallbacks(pendingVoiceStartTask);
-            pendingVoiceStartTask = null;
-        }
-        if (voiceReadyWatchdog != null) {
-            handler.removeCallbacks(voiceReadyWatchdog);
-            voiceReadyWatchdog = null;
-        }
-        if (voiceResultWatchdog != null) {
-            handler.removeCallbacks(voiceResultWatchdog);
-            voiceResultWatchdog = null;
-        }
-    }
-
-    private void safeDestroySpeechRecognizer(SpeechRecognizer old) {
-        if (old == null) return;
-        try { old.cancel(); } catch (Exception ignored) { }
-        try { old.destroy(); } catch (Exception ignored) { }
-    }
-
-    private void destroySpeechRecognizer(boolean asyncCleanup) {
-        activeRecognizerId++;
-        voiceSessionToken++;
-        cancelVoiceTimers();
-        isListening = false;
-        isSpeechReady = false;
-
-        final SpeechRecognizer old = speechRecognizer;
-        speechRecognizer = null;
-        if (old != null) {
-            if (asyncCleanup) {
-                handler.post(() -> safeDestroySpeechRecognizer(old));
-            } else {
-                safeDestroySpeechRecognizer(old);
-            }
-        }
-    }
-
-    private void stopSpeechListeningIfActive() {
-        voiceSessionToken++;
-        cancelVoiceTimers();
-        if (speechRecognizer != null && isListening) {
-            try { speechRecognizer.cancel(); } catch (Exception ignored) { }
-        }
-        isListening = false;
-        isSpeechReady = false;
-    }
-
-    private ComponentName resolvePreferredSpeechService() {
-        try {
-            PackageManager pm = getPackageManager();
-            Intent serviceIntent = new Intent(RecognitionService.SERVICE_INTERFACE);
-            List<ResolveInfo> services = pm.queryIntentServices(serviceIntent, 0);
-            if (services == null || services.isEmpty()) return null;
-
-            ComponentName googleAppFallback = null;
-            for (ResolveInfo info : services) {
-                if (info == null || info.serviceInfo == null) continue;
-                String pkg = info.serviceInfo.packageName;
-                String cls = info.serviceInfo.name;
-                if (pkg == null || cls == null) continue;
-                if ("com.google.android.tts".equals(pkg)) {
-                    return new ComponentName(pkg, cls);
-                }
-                if (googleAppFallback == null && "com.google.android.googlequicksearchbox".equals(pkg)) {
-                    googleAppFallback = new ComponentName(pkg, cls);
-                }
-            }
-            return googleAppFallback;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    private static boolean containsMyanmarScript(String text) {
-        if (text == null) return false;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if ((c >= '\u1000' && c <= '\u109F')
-                    || (c >= '\uAA60' && c <= '\uAA7F')
-                    || (c >= '\uA9E0' && c <= '\uA9FF')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static String selectBestVoiceResult(ArrayList<String> results, float[] scores, String languageTag) {
-        if (results == null || results.isEmpty()) return "";
-        boolean expectMyanmar = "my-MM".equalsIgnoreCase(languageTag);
-        String best = null;
-        float bestScore = -1.0f;
-
-        for (int i = 0; i < results.size(); i++) {
-            String candidate = results.get(i);
-            if (candidate == null) continue;
-            String trimmed = candidate.trim();
-            if (trimmed.isEmpty()) continue;
-
-            boolean hasMyanmar = containsMyanmarScript(trimmed);
-            if (expectMyanmar && !hasMyanmar) continue;
-            if (!expectMyanmar && hasMyanmar) continue;
-
-            float score = (scores != null && i < scores.length) ? scores[i] : 0.0f;
-            if (best == null || score > bestScore) {
-                best = trimmed;
-                bestScore = score;
-            }
-        }
-
-        if (best == null) {
-            for (int i = 0; i < results.size(); i++) {
-                String candidate = results.get(i);
-                if (candidate != null && !candidate.trim().isEmpty()) {
-                    best = candidate.trim();
-                    break;
-                }
-            }
-        }
-
-        if (best == null) return "";
-        if (expectMyanmar) {
-            return Normalizer.normalize(best, Normalizer.Form.NFC);
-        }
-        return best;
-    }
-
-    private Intent createSpeechIntent() {
-        String voiceLang = (layoutManager != null && layoutManager.currentLanguageId == 1) ? "my-MM" : "en-US";
-        activeVoiceLanguageTag = voiceLang;
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLang);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLang);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_COMPLETE_SILENCE_MS);
-        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_POSSIBLY_COMPLETE_SILENCE_MS);
-        intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-        return intent;
-    }
-
-    private SpeechRecognizer getOrCreateSpeechRecognizer() {
-        if (speechRecognizer != null) {
-            return speechRecognizer;
-        }
-
-        ComponentName preferredService = resolvePreferredSpeechService();
-        if (preferredService == null && !SpeechRecognizer.isRecognitionAvailable(this)) {
-            return null;
-        }
-
-        final int myRecognizerId = ++activeRecognizerId;
-        SpeechRecognizer recognizer = null;
-        if (preferredService != null) {
-            try {
-                recognizer = SpeechRecognizer.createSpeechRecognizer(this, preferredService);
-            } catch (Exception ignored) {
-                recognizer = null;
-            }
-        }
-        if (recognizer == null) {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
-        }
-
-        recognizer.setRecognitionListener(new RecognitionListener() {
-            @Override
-            public void onReadyForSpeech(Bundle p) {
-                if (myRecognizerId != activeRecognizerId) return;
-                if (voiceReadyWatchdog != null) {
-                    handler.removeCallbacks(voiceReadyWatchdog);
-                    voiceReadyWatchdog = null;
-                }
-                isSpeechReady = true;
-                hasRetriedWakeUp = false;
-                silenceTalkBack();
-                if (feedbackManager != null) feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-            }
-
-            @Override public void onBeginningOfSpeech() {}
-            @Override public void onRmsChanged(float r) {}
-            @Override public void onBufferReceived(byte[] b) {}
-
-            @Override
-            public void onEndOfSpeech() {
-                if (myRecognizerId != activeRecognizerId) return;
-                isListening = false;
-                final int token = voiceSessionToken;
-                if (voiceResultWatchdog != null) handler.removeCallbacks(voiceResultWatchdog);
-                voiceResultWatchdog = () -> {
-                    if (token == voiceSessionToken && myRecognizerId == activeRecognizerId) {
-                        destroySpeechRecognizer(true);
-                        if (feedbackManager != null) feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                    }
-                };
-                handler.postDelayed(voiceResultWatchdog, VOICE_RESULT_TIMEOUT_MS);
-            }
-
-            @Override
-            public void onError(int error) {
-                if (myRecognizerId != activeRecognizerId) return;
-                boolean wasReady = isSpeechReady;
-                cancelVoiceTimers();
-                isListening = false;
-                isSpeechReady = false;
-
-                boolean needsRebuild = (
-                        error == ERROR_SERVER_DISCONNECTED_COMPAT
-                        || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                        || error == SpeechRecognizer.ERROR_CLIENT
-                        || error == SpeechRecognizer.ERROR_AUDIO
-                        || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
-                );
-                if (needsRebuild) {
-                    destroySpeechRecognizer(true);
-                }
-
-                boolean isWakeUpFailure = !wasReady && (
-                        error == SpeechRecognizer.ERROR_NETWORK
-                        || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
-                        || error == SpeechRecognizer.ERROR_SERVER
-                        || error == SpeechRecognizer.ERROR_CLIENT
-                        || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                        || error == SpeechRecognizer.ERROR_AUDIO
-                        || error == ERROR_SERVER_DISCONNECTED_COMPAT
-                );
-
-                if (isWakeUpFailure && !hasRetriedWakeUp) {
-                    hasRetriedWakeUp = true;
-                    launchVoiceSession(true);
-                    return;
-                }
-
-                if (feedbackManager != null) feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-            }
-
-            @Override
-            public void onResults(Bundle r) {
-                if (myRecognizerId != activeRecognizerId) return;
-                cancelVoiceTimers();
-                isListening = false;
-                isSpeechReady = false;
-                hasRetriedWakeUp = false;
-
-                ArrayList<String> matches = (r != null) ? r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
-                float[] scores = (r != null) ? r.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES) : null;
-                String bestResult = selectBestVoiceResult(matches, scores, activeVoiceLanguageTag);
-                InputConnection ic = getCurrentInputConnection();
-                if (!bestResult.isEmpty() && ic != null) {
-                    String committed = bestResult + " ";
-                    if (ic.commitText(committed, 1)) {
-                        if (inputLogic != null) inputLogic.resetPreVowelState();
-                        appendToShadow(committed);
-                        currentWord.setLength(0);
-                        hideCandidatesImmediately();
-                        updateShiftState(false);
-                    }
-                }
-            }
-
-            @Override public void onPartialResults(Bundle p) {}
-            @Override public void onEvent(int t, Bundle p) {}
-        });
-
-        speechRecognizer = recognizer;
-        return recognizer;
-    }
-
-    private void startVoiceInput() {
-        cancelPendingSpeechTasks();
-        stopSpeech();
-        if (accessibilityManager != null && accessibilityManager.isEnabled()) {
-            accessibilityManager.interrupt();
-        }
-        if (layoutManager != null && layoutManager.currentLanguageId == 2) {
-            if (canUseShanVoice() && shanVoiceInput != null) shanVoiceInput.toggle();
-            return;
-        }
-        if (layoutManager != null && layoutManager.currentLanguageId == 1
-                && getSharedPreferences("KeyboardPrefs", Context.MODE_PRIVATE)
-                        .getBoolean("myanmar_offline_enabled", false)
-                && canUseMyanmarOfflineVoice()) {
-            if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.toggle();
-            return;
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Intent intent = new Intent(this, ShanVoiceConsentActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-            return;
-        }
-
-        if (isListening) {
-            if (speechRecognizer != null && isSpeechReady) {
-                try {
-                    speechRecognizer.stopListening();
-                } catch (Exception ignored) {
-                    destroySpeechRecognizer(true);
-                }
-                isListening = false;
-            } else {
-                stopSpeechListeningIfActive();
-            }
-            return;
-        }
-
-        hasRetriedWakeUp = false;
-        launchVoiceSession(false);
-    }
-
-    private void launchVoiceSession(final boolean isRetry) {
-        cancelVoiceTimers();
-        final int sessionToken = ++voiceSessionToken;
-
-        long delayMs;
-        if (isRetry) {
-            delayMs = VOICE_RETRY_DELAY_MS;
-        } else {
-            cancelPendingSpeechTasks();
-            stopSpeech();
-            boolean a11yOn = (accessibilityManager != null && accessibilityManager.isEnabled());
-            if (a11yOn) {
-                silenceTalkBack();
-                delayMs = 225L;
-            } else {
-                delayMs = 0L;
-            }
-        }
-
-        Runnable startTask = () -> {
-            pendingVoiceStartTask = null;
-            if (sessionToken != voiceSessionToken) return;
-
-            SpeechRecognizer recognizer = getOrCreateSpeechRecognizer();
-            if (recognizer == null) return;
-
-            try {
-                isListening = true;
-                isSpeechReady = false;
-                recognizer.startListening(createSpeechIntent());
-
-                voiceReadyWatchdog = () -> {
-                    if (sessionToken == voiceSessionToken && isListening && !isSpeechReady) {
-                        destroySpeechRecognizer(true);
-                        if (!hasRetriedWakeUp) {
-                            hasRetriedWakeUp = true;
-                            launchVoiceSession(true);
-                        } else if (feedbackManager != null) {
-                            feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
-                        }
-                    }
-                };
-                handler.postDelayed(voiceReadyWatchdog, VOICE_READY_TIMEOUT_MS);
-            } catch (Exception e) {
-                destroySpeechRecognizer(true);
-                if (!hasRetriedWakeUp) {
-                    hasRetriedWakeUp = true;
-                    launchVoiceSession(true);
-                }
-            }
-        };
-
-        if (delayMs <= 0L) {
-            startTask.run();
-        } else {
-            pendingVoiceStartTask = startTask;
-            handler.postDelayed(startTask, delayMs);
-        }
-    }
-
-    private void initCandidateViews(boolean isDarkTheme) {
-        candidateContainer.removeAllViews();
-        candidateViews.clear();
-        candidateContainer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        int textColor = isDarkTheme ? Color.WHITE : Color.BLACK;
-        for (int i = 0; i < 3; i++) {
-            TextView tv = new TextView(this);
-            tv.setTextColor(textColor);
-            tv.setTextSize(18);
-            tv.setPadding(30, 10, 30, 10);
-            tv.setGravity(Gravity.CENTER);
-            tv.setBackgroundResource(android.R.drawable.btn_default);
-            tv.setVisibility(View.INVISIBLE);
-            tv.setClickable(false);
-            tv.setFocusable(false);
-            tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            tv.setOnClickListener(candidateListener);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-            p.setMargins(5, 0, 5, 0);
-            candidateContainer.addView(tv, p);
-            candidateViews.add(tv);
-        }
-    }
-
     private boolean isTouchExplorationActive() {
-        return accessibilityManager != null && accessibilityManager.isTouchExplorationEnabled();
+        return echoController != null && echoController.isTouchExplorationEnabled();
     }
 
-    @Override public void onKey(int p, int[] k) {
-        if (isTouchExplorationActive() && touchHandler != null && touchHandler.consumeHoverOwnedTouch()) {
-            return;
-        }
-        if (touchHandler != null && touchHandler.isLongPressHandled()) {
-            return;
-        }
+    @Override
+    public void onKey(int p, int[] k) {
+        if (isTouchExplorationActive() && touchHandler != null && touchHandler.consumeHoverOwnedTouch()) return;
+        if (touchHandler != null && touchHandler.isLongPressHandled()) return;
         handleInput(p, null);
     }
 
-    @Override public void onText(CharSequence t) {
-        if (isTouchExplorationActive() && touchHandler != null && touchHandler.consumeHoverOwnedTouch()) {
-            return;
-        }
+    @Override
+    public void onText(CharSequence t) {
+        if (isTouchExplorationActive() && touchHandler != null && touchHandler.consumeHoverOwnedTouch()) return;
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || t == null) return;
         stopSpeech();
         ic.commitText(t, 1);
-        if (inputLogic != null) inputLogic.resetPreVowelState();
-        if (!shadowNeedsResync) {
-            appendToShadow(t);
+        if (textProcessor != null) textProcessor.resetPreVowelState();
+        if (echoController != null) {
+            echoController.appendIfSynced(t);
+            echoController.scheduleSmartEchoFromEditBox(t.toString());
         }
-        if (useSmartEcho) {
-            scheduleSmartEchoFromEditBox(t.toString());
-        }
-        triggerCandidateUpdate(160);
+        if (candidateController != null) candidateController.triggerUpdate(160);
         if (feedbackManager != null) feedbackManager.playSound(0);
-        if (layoutManager != null && !layoutManager.isSymbols && !layoutManager.isEmoji && layoutManager.isCaps && !layoutManager.isCapsLocked) {
+        if (layoutManager != null && !layoutManager.isSymbols && !layoutManager.isEmoji
+                && layoutManager.isCaps && !layoutManager.isCapsLocked) {
             layoutManager.isCaps = false;
             layoutManager.updateKeyboardLayout();
         }
@@ -1643,17 +784,15 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         updateShiftState(false);
     }
 
-    @Override public void onPress(int p) {
+    @Override
+    public void onPress(int p) {
         if (feedbackManager != null) feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_FOCUS);
-        if (touchHandler != null) {
-            touchHandler.handleStandardPress(p);
-        }
+        if (touchHandler != null) touchHandler.handleStandardPress(p);
     }
 
-    @Override public void onRelease(int p) {
-        if (touchHandler != null) {
-            touchHandler.cancelAllLongPress();
-        }
+    @Override
+    public void onRelease(int p) {
+        if (touchHandler != null) touchHandler.cancelAllLongPress();
     }
 
     @Override
@@ -1661,13 +800,11 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         if (isInputViewShown()) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                 String text = moveCursorNativelyAndGetText(false, AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_CHARACTER);
-                if (text != null) announceText(text);
-                else announceText("Start");
+                announceText(text != null ? text : "Start");
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
                 String text = moveCursorNativelyAndGetText(true, AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_CHARACTER);
-                if (text != null) announceText(text);
-                else announceText("End");
+                announceText(text != null ? text : "End");
                 return true;
             }
         }
@@ -1685,24 +822,20 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
     @Override
     public void swipeLeft() {
         String text = moveCursorNativelyAndGetText(false, AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_CHARACTER);
-        if (text != null) announceText(text);
-        else announceText("Start");
+        announceText(text != null ? text : "Start");
     }
 
     @Override
     public void swipeRight() {
         String text = moveCursorNativelyAndGetText(true, AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_CHARACTER);
-        if (text != null) announceText(text);
-        else announceText("End");
+        announceText(text != null ? text : "End");
     }
 
     public String moveCursorNativelyAndGetText(boolean isForward, int granularity) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return null;
 
-        ExtractedTextRequest request = new ExtractedTextRequest();
-        ExtractedText extractedText = ic.getExtractedText(request, 0);
-
+        ExtractedText extractedText = ic.getExtractedText(new ExtractedTextRequest(), 0);
         if (extractedText == null || extractedText.text == null) return null;
 
         int currentPos = extractedText.selectionStart;
@@ -1713,118 +846,102 @@ public class SaiNawKeyboardService extends InputMethodService implements Keyboar
         if (granularity == AccessibilityNodeInfoCompat.MOVEMENT_GRANULARITY_WORD) {
             if (isForward) {
                 newPos = text.indexOf(' ', currentPos);
-                if (newPos == -1) newPos = text.length();
-                else newPos++;
+                newPos = (newPos == -1) ? text.length() : newPos + 1;
                 if (newPos > currentPos) traversedText = text.substring(currentPos, newPos);
-            } else {
-                if (currentPos > 0) {
-                    newPos = text.lastIndexOf(' ', currentPos - 2);
-                    if (newPos == -1) newPos = 0;
-                    else newPos++;
-                    if (currentPos > newPos) traversedText = text.substring(newPos, currentPos);
-                }
+            } else if (currentPos > 0) {
+                newPos = text.lastIndexOf(' ', currentPos - 2);
+                newPos = (newPos == -1) ? 0 : newPos + 1;
+                if (currentPos > newPos) traversedText = text.substring(newPos, currentPos);
             }
         } else {
-            if (isForward) {
-                if (currentPos < text.length()) {
-                    newPos = currentPos + 1;
-                    traversedText = text.substring(currentPos, currentPos + 1);
-                }
-            } else {
-                if (currentPos > 0) {
-                    newPos = currentPos - 1;
-                    traversedText = text.substring(currentPos - 1, currentPos);
-                }
+            if (isForward && currentPos < text.length()) {
+                newPos = currentPos + 1;
+                traversedText = text.substring(currentPos, newPos);
+            } else if (!isForward && currentPos > 0) {
+                newPos = currentPos - 1;
+                traversedText = text.substring(newPos, currentPos);
             }
         }
 
         if (newPos != currentPos) {
             ic.setSelection(newPos, newPos);
-            shadowNeedsResync = true;
-            if (inputLogic != null) inputLogic.onCursorOrContextChanged();
+            if (echoController != null) echoController.markShadowNeedsResync();
+            if (textProcessor != null) textProcessor.onCursorOrContextChanged();
             return traversedText;
         }
         return null;
     }
 
-    @Override public void swipeDown() {}
-    @Override public void swipeUp() {}
+    @Override public void swipeDown() { }
+    @Override public void swipeUp() { }
 
-    @Override public void onWindowHidden() {
-        cancelPendingSpeechTasks();
-        if (shanVoiceInput != null) shanVoiceInput.cancel();
-        if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
-        stopSpeechListeningIfActive();
+    @Override
+    public void onWindowHidden() {
+        cancelActiveVoiceInputs();
         super.onWindowHidden();
     }
 
-    @Override public void onFinishInputView(boolean finishingInput) {
-        cancelPendingSpeechTasks();
-        if (shanVoiceInput != null) shanVoiceInput.cancel();
-        if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
-        stopSpeechListeningIfActive();
+    @Override
+    public void onFinishInputView(boolean finishingInput) {
+        cancelActiveVoiceInputs();
         super.onFinishInputView(finishingInput);
     }
 
-    @Override public void onFinishInput() {
-        cancelPendingSpeechTasks();
-        if (shanVoiceInput != null) shanVoiceInput.cancel();
-        if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.cancelForInputLoss();
-        stopSpeechListeningIfActive();
+    @Override
+    public void onFinishInput() {
+        cancelActiveVoiceInputs();
         super.onFinishInput();
     }
 
-    @Override public void onTrimMemory(int level) {
+    @Override
+    public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+        if (level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
             MyanmarOfflineRuntime.getInstance(this).onTrimMemoryBackground();
         }
     }
 
-    @Override public void onDestroy() {
-        cancelPendingSpeechTasks();
+    @Override
+    public void onDestroy() {
+        if (echoController != null) {
+            echoController.release();
+            echoController = null;
+        }
+        if (systemVoiceInput != null) {
+            systemVoiceInput.destroy();
+            systemVoiceInput = null;
+        }
         if (accessibilityHelper != null) accessibilityHelper.shutdown();
         if (feedbackManager != null) feedbackManager.release();
         if (shanVoiceInput != null) shanVoiceInput.destroy();
         if (myanmarOfflineVoiceInput != null) myanmarOfflineVoiceInput.destroy();
-        destroySpeechRecognizer(false);
+        if (voiceBells != null) {
+            voiceBells.release();
+            voiceBells = null;
+        }
         super.onDestroy();
-        if (shanTts != null) {
-            isShanTtsSpeaking = false;
-            try { shanTts.stop(); shanTts.shutdown(); } catch (Exception ignored) { }
+        if (candidateController != null) {
+            candidateController.destroy();
+            candidateController = null;
         }
-        if (dbExecutor != null && !dbExecutor.isShutdown()) dbExecutor.shutdown();
-        if (isReceiverRegistered) {
-            try { unregisterReceiver(userUnlockReceiver); } catch (Exception ignored) { }
-            isReceiverRegistered = false;
-        }
-        if (touchHandler != null) {
-            touchHandler.cancelAllLongPress();
-        }
-        handler.removeCallbacks(pendingCandidateUpdate);
+        if (touchHandler != null) touchHandler.cancelAllLongPress();
     }
 
     @Override
-    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd, int candidatesStart, int candidatesEnd) {
+    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
+                                  int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
         hasTextSelection = (newSelStart != newSelEnd);
         if (newSelStart == 0 && newSelEnd == 0) {
-            shadowLine.setLength(0);
-            currentWord.setLength(0);
-            shadowNeedsResync = true;
-            if (inputLogic != null) inputLogic.onCursorOrContextChanged();
+            if (echoController != null) echoController.resetShadow(true);
+            if (textProcessor != null) textProcessor.onCursorOrContextChanged();
             updateShiftState(true);
         } else if (newSelEnd != oldSelEnd + 1 || hasTextSelection) {
-            shadowNeedsResync = true;
+            if (echoController != null) echoController.markShadowNeedsResync();
             if (Math.abs(newSelEnd - oldSelEnd) > 2) {
-                if (inputLogic != null) inputLogic.onCursorOrContextChanged();
+                if (textProcessor != null) textProcessor.onCursorOrContextChanged();
                 updateShiftState(true);
             }
         }
-    }
-
-    @Override
-    public void onUpdateCursorAnchorInfo(CursorAnchorInfo cursorAnchorInfo) {
-        super.onUpdateCursorAnchorInfo(cursorAnchorInfo);
     }
 }

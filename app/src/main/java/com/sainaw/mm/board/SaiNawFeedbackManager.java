@@ -20,6 +20,7 @@ public class SaiNawFeedbackManager {
     public static final int HAPTIC_TYPE = 1;
     public static final int HAPTIC_LONG_PRESS = 2;
     public static final int HAPTIC_FOCUS = 3;
+    public static final int HAPTIC_SPECIAL_KEY = 4;
 
     private static final long FOCUS_THROTTLE_MS = 30L;
 
@@ -33,7 +34,6 @@ public class SaiNawFeedbackManager {
     private final ExecutorService hapticExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService soundExecutor = Executors.newSingleThreadExecutor();
 
-    // Latest-wins haptic state so rapid typing/hovering never builds up delayed vibrations
     private final AtomicInteger pendingHapticType = new AtomicInteger(0);
     private final AtomicBoolean hapticTaskScheduled = new AtomicBoolean(false);
     private volatile long lastFocusHapticMs = 0L;
@@ -45,11 +45,12 @@ public class SaiNawFeedbackManager {
     private volatile String selectedSoundPack;
     private volatile boolean released = false;
 
-    // Pre-built VibrationEffect cache (typed as Object for API < 26 class verification safety)
     private volatile Object cachedEffectType;
+    private volatile Object cachedEffectSpecial;
     private volatile Object cachedEffectLongPress;
     private volatile Object cachedEffectFocus;
     private volatile long cachedDurType = 30L;
+    private volatile long cachedDurSpecial = 50L;
     private volatile long cachedDurLongPress = 45L;
     private volatile long cachedDurFocus = 15L;
 
@@ -78,14 +79,18 @@ public class SaiNawFeedbackManager {
                 Object effectObj;
                 if (type == HAPTIC_FOCUS) effectObj = cachedEffectFocus;
                 else if (type == HAPTIC_LONG_PRESS) effectObj = cachedEffectLongPress;
+                else if (type == HAPTIC_SPECIAL_KEY) effectObj = cachedEffectSpecial;
                 else effectObj = cachedEffectType;
 
                 if (effectObj instanceof VibrationEffect) {
                     vibrator.vibrate((VibrationEffect) effectObj);
                 }
             } else {
-                long dur = (type == HAPTIC_FOCUS) ? cachedDurFocus
-                        : ((type == HAPTIC_LONG_PRESS) ? cachedDurLongPress : cachedDurType);
+                long dur;
+                if (type == HAPTIC_FOCUS) dur = cachedDurFocus;
+                else if (type == HAPTIC_LONG_PRESS) dur = cachedDurLongPress;
+                else if (type == HAPTIC_SPECIAL_KEY) dur = cachedDurSpecial;
+                else dur = cachedDurType;
                 vibrator.vibrate(dur);
             }
         } catch (Exception ignored) { }
@@ -141,16 +146,25 @@ public class SaiNawFeedbackManager {
 
         long focusDur = Math.max(10L, baseDur / 2L);
         long longDur = (long) (baseDur * 1.5);
+        long specialDur = (strength == 0) ? 50L : baseDur;
 
         cachedDurType = baseDur;
+        cachedDurSpecial = specialDur;
         cachedDurFocus = focusDur;
         cachedDurLongPress = longDur;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             int typeAmp = (strength == 0) ? VibrationEffect.DEFAULT_AMPLITUDE : baseAmp;
+            int specialAmp = (strength == 0) ? 255 : baseAmp;
             int focusAmp = (strength == 0) ? VibrationEffect.DEFAULT_AMPLITUDE : Math.max(10, baseAmp / 2);
 
-            cachedEffectType = VibrationEffect.createOneShot(baseDur, typeAmp);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && strength == 0) {
+                cachedEffectType = VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK);
+                cachedEffectSpecial = VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK);
+            } else {
+                cachedEffectType = VibrationEffect.createOneShot(baseDur, typeAmp);
+                cachedEffectSpecial = VibrationEffect.createOneShot(specialDur, specialAmp);
+            }
             cachedEffectFocus = VibrationEffect.createOneShot(focusDur, focusAmp);
             cachedEffectLongPress = VibrationEffect.createOneShot(longDur, typeAmp);
         }
@@ -172,24 +186,26 @@ public class SaiNawFeedbackManager {
             if (packName == null || "System Default".equals(packName)) return;
 
             File dir = new File(new File(context.getFilesDir(), "custom_sound_packs"), packName);
-            if (dir.exists() && dir.isDirectory()) {
-                File[] files = dir.listFiles();
-                if (files != null) {
-                    for (File f : files) {
-                        if (released || !packName.equals(selectedSoundPack)) return;
-                        String name = f.getName();
-                        int dotIdx = name.lastIndexOf('.');
-                        if (dotIdx > 0) {
-                            String keyName = name.substring(0, dotIdx);
-                            try {
-                                int soundId = pool.load(f.getAbsolutePath(), 1);
-                                soundMap.put(keyName, soundId);
-                            } catch (Exception ignored) { }
-                        }
-                    }
+            if (!dir.exists() || !dir.isDirectory()) return;
+            File[] files = dir.listFiles();
+            if (files == null) return;
+
+            for (File f : files) {
+                if (released || !packName.equals(selectedSoundPack)) return;
+                String name = f.getName();
+                int dotIdx = name.lastIndexOf('.');
+                if (dotIdx > 0) {
+                    try {
+                        soundMap.put(name.substring(0, dotIdx), pool.load(f.getAbsolutePath(), 1));
+                    } catch (Exception ignored) { }
                 }
             }
         });
+    }
+
+    public void playClickHaptic(int keyCode) {
+        boolean isSpecial = (keyCode == -5 || keyCode == 32 || keyCode == -4 || keyCode == 10);
+        playHaptic(isSpecial ? HAPTIC_SPECIAL_KEY : HAPTIC_TYPE);
     }
 
     public void playHaptic(int type) {
@@ -203,7 +219,7 @@ public class SaiNawFeedbackManager {
 
         while (true) {
             int cur = pendingHapticType.get();
-            if (type == HAPTIC_FOCUS && (cur == HAPTIC_TYPE || cur == HAPTIC_LONG_PRESS)) {
+            if (type == HAPTIC_FOCUS && (cur == HAPTIC_TYPE || cur == HAPTIC_SPECIAL_KEY || cur == HAPTIC_LONG_PRESS)) {
                 break;
             }
             if (pendingHapticType.compareAndSet(cur, type)) {
@@ -235,7 +251,8 @@ public class SaiNawFeedbackManager {
             else if (primaryCode == -1) keyStr = "shift";
             else if (primaryCode == -101) keyStr = "language";
             else if (primaryCode == -2 || primaryCode == -6) keyStr = "symbols";
-            else if (primaryCode == -7 || primaryCode == -102 || primaryCode == -103) keyStr = "emoji";
+            else if (primaryCode == -7 || primaryCode == -102 || primaryCode == -103
+                    || primaryCode == -104 || primaryCode == -105) keyStr = "emoji";
             else keyStr = String.valueOf((char) primaryCode);
 
             Integer soundId = soundMap.get(keyStr);

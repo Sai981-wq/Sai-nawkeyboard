@@ -13,9 +13,6 @@ import android.view.inputmethod.InputMethodManager;
 import java.util.List;
 
 public class SaiNawTouchHandler {
-    private static final long FOCUS_HAPTIC_THROTTLE_MS = 32L;
-
-    // Swipe / gesture rejection constants for Screen Reader Lift-to-Type
     private static final int HOVER_SAMPLE_CAPACITY = 12;
     private static final long RECENT_MOTION_WINDOW_MS = 130L;
     private static final long FAST_SWIPE_MAX_DURATION_MS = 260L;
@@ -23,7 +20,6 @@ public class SaiNawTouchHandler {
     private static final long MIN_DWELL_AFTER_FAST_SLIDE_MS = 110L;
     private static final float FLICK_SPEED_DP_PER_SEC = 300f;
 
-    // One-shot Timer guard to absorb CSR/TalkBack's follow-up click right after Lift-to-Type
     private static final long HOVER_TIMER_SAME_KEY_MS = 350L;
     private static final long HOVER_TIMER_LAYOUT_SWITCH_MS = 450L;
     private static final long HOVER_TIMER_ADJACENT_KEY_MS = 180L;
@@ -31,7 +27,7 @@ public class SaiNawTouchHandler {
     private final SaiNawKeyboardService service;
     private final SaiNawLayoutManager layoutManager;
     private final SaiNawFeedbackManager feedbackManager;
-    private final SaiNawEmojiManager emojiManager;
+    private final SaiNawLabelManager labelManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private final float density;
@@ -45,7 +41,6 @@ public class SaiNawTouchHandler {
     private final float topRowUpwardPx;
     private final float topRowTotalUpwardPx;
 
-    // Zero-allocation ring buffer tracking recent hover coordinates
     private final float[] sampleX = new float[HOVER_SAMPLE_CAPACITY];
     private final float[] sampleY = new float[HOVER_SAMPLE_CAPACITY];
     private final long[] sampleTime = new long[HOVER_SAMPLE_CAPACITY];
@@ -63,9 +58,7 @@ public class SaiNawTouchHandler {
     private boolean isLongPressHandled = false;
     private boolean isDeleteActive = false;
     private int currentEmojiCode = 0;
-    private long lastFocusHapticTime = 0L;
 
-    // One-shot timer state for the hover-exit just handled by Lift-to-Type
     private boolean pendingHoverExitConsume = false;
     private boolean lastHoverExitChangedLayout = false;
     private int lastHoverExitVirtualId = -1;
@@ -81,11 +74,11 @@ public class SaiNawTouchHandler {
     public SaiNawTouchHandler(SaiNawKeyboardService service,
                               SaiNawLayoutManager layoutManager,
                               SaiNawFeedbackManager feedbackManager,
-                              SaiNawEmojiManager emojiManager) {
+                              SaiNawLabelManager labelManager) {
         this.service = service;
         this.layoutManager = layoutManager;
         this.feedbackManager = feedbackManager;
-        this.emojiManager = emojiManager;
+        this.labelManager = labelManager;
 
         this.density = service.getResources().getDisplayMetrics().density;
         this.strongUpwardSwipePx = 24f * density;
@@ -101,30 +94,21 @@ public class SaiNawTouchHandler {
         this.spaceLongPressTask = () -> {
             isLongPressHandled = true;
             feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_LONG_PRESS);
-            InputMethodManager imeManager = (InputMethodManager) service.getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imeManager != null) imeManager.showInputMethodPicker();
+            showImePicker();
         };
-
         this.shiftLongPressTask = () -> {
             isLongPressHandled = true;
-            layoutManager.isCapsLocked = true;
-            layoutManager.isCaps = true;
             feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_LONG_PRESS);
-            layoutManager.updateKeyboardLayout();
-            service.announceText("Shift Locked");
+            lockShift();
         };
-
         this.enterLongPressTask = () -> {
             isLongPressHandled = true;
             feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_LONG_PRESS);
-            Intent intent = new Intent(service, SettingsActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            service.startActivity(intent);
+            openSettings();
         };
-
         this.emojiLongPressTask = () -> {
-            if (currentEmojiCode != 0) {
-                String desc = emojiManager.getMmDescription(currentEmojiCode);
+            if (currentEmojiCode != 0 && labelManager != null) {
+                String desc = labelManager.getEmojiDescription(currentEmojiCode);
                 if (desc != null) {
                     isLongPressHandled = true;
                     feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_LONG_PRESS);
@@ -132,7 +116,6 @@ public class SaiNawTouchHandler {
                 }
             }
         };
-
         this.deleteLoopTask = new Runnable() {
             @Override
             public void run() {
@@ -143,7 +126,6 @@ public class SaiNawTouchHandler {
                 }
             }
         };
-
         this.deleteStartTask = () -> {
             isLongPressHandled = true;
             isDeleteActive = true;
@@ -151,48 +133,57 @@ public class SaiNawTouchHandler {
         };
     }
 
-    public void loadSettings(SharedPreferences prefs) {
-        isLiftToType = prefs.getBoolean("lift_to_type", true);
-        if (!isLiftToType) {
-            clearHoverExitTimer();
-        }
+    private void showImePicker() {
+        InputMethodManager imeManager = (InputMethodManager) service.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imeManager != null) imeManager.showInputMethodPicker();
     }
 
-    public void handleStandardPress(int primaryCode) {
-        cancelAllLongPress();
-        if (primaryCode == 32) handler.postDelayed(spaceLongPressTask, 1500);
-        else if (primaryCode == -5) handler.postDelayed(deleteStartTask, 600);
-        else if (primaryCode == -1) handler.postDelayed(shiftLongPressTask, 1200);
-        else if (primaryCode == -4) handler.postDelayed(enterLongPressTask, 3000);
-        else {
-            Keyboard.Key key = findKeyByCode(primaryCode);
-            if (key != null) {
-                int resolvedEmojiCode = resolveEmojiCode(key);
-                if (resolvedEmojiCode != 0) {
-                    currentEmojiCode = resolvedEmojiCode;
-                    handler.postDelayed(emojiLongPressTask, 1000);
-                }
+    private void lockShift() {
+        layoutManager.isCapsLocked = true;
+        layoutManager.isCaps = true;
+        layoutManager.updateKeyboardLayout();
+        service.announceText("Shift Locked");
+    }
+
+    private void openSettings() {
+        Intent intent = new Intent(service, SettingsActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        service.startActivity(intent);
+    }
+
+    private void scheduleLongPress(Keyboard.Key key, int primaryCode, long deleteDelayMs) {
+        if (primaryCode == 32) {
+            handler.postDelayed(spaceLongPressTask, 1500);
+        } else if (primaryCode == -5) {
+            handler.postDelayed(deleteStartTask, deleteDelayMs);
+        } else if (primaryCode == -1) {
+            handler.postDelayed(shiftLongPressTask, 1200);
+        } else if (primaryCode == -4) {
+            handler.postDelayed(enterLongPressTask, 3000);
+        } else if (labelManager != null) {
+            Keyboard.Key target = (key != null) ? key : findKeyByCode(primaryCode);
+            int resolvedEmojiCode = labelManager.resolveEmojiCode(target);
+            if (resolvedEmojiCode != 0) {
+                currentEmojiCode = resolvedEmojiCode;
+                handler.postDelayed(emojiLongPressTask, 1000);
             }
         }
     }
 
+    public void loadSettings(SharedPreferences prefs) {
+        isLiftToType = prefs.getBoolean("lift_to_type", true);
+        if (!isLiftToType) clearHoverExitTimer();
+    }
+
+    public void handleStandardPress(int primaryCode) {
+        cancelAllLongPress();
+        scheduleLongPress(null, primaryCode, 600L);
+    }
+
     public boolean performLongPressAction(int primaryCode) {
-        if (primaryCode == 32) {
-            InputMethodManager imeManager = (InputMethodManager) service.getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imeManager != null) imeManager.showInputMethodPicker();
-            return true;
-        } else if (primaryCode == -1) {
-            layoutManager.isCapsLocked = true;
-            layoutManager.isCaps = true;
-            layoutManager.updateKeyboardLayout();
-            service.announceText("Shift Locked");
-            return true;
-        } else if (primaryCode == -4) {
-            Intent intent = new Intent(service, SettingsActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            service.startActivity(intent);
-            return true;
-        }
+        if (primaryCode == 32) { showImePicker(); return true; }
+        if (primaryCode == -1) { lockShift(); return true; }
+        if (primaryCode == -4) { openSettings(); return true; }
         return false;
     }
 
@@ -219,35 +210,20 @@ public class SaiNawTouchHandler {
         lastHoverExitHandledMs = 0L;
     }
 
-    /**
-     * Absorbs CSR/TalkBack's follow-up ACTION_CLICK right after Lift-to-Type handled ACTION_HOVER_EXIT.
-     */
     public boolean consumeHoverOwnedClick(int virtualViewId) {
-        if (!pendingHoverExitConsume) {
-            return false;
-        }
+        if (!pendingHoverExitConsume) return false;
         long elapsed = SystemClock.uptimeMillis() - lastHoverExitHandledMs;
         int handledId = lastHoverExitVirtualId;
         boolean changedLayout = lastHoverExitChangedLayout;
         clearHoverExitTimer();
 
-        if (changedLayout && elapsed <= HOVER_TIMER_LAYOUT_SWITCH_MS) {
-            return true;
-        }
-        if (virtualViewId == handledId && elapsed <= HOVER_TIMER_SAME_KEY_MS) {
-            return true;
-        }
+        if (changedLayout && elapsed <= HOVER_TIMER_LAYOUT_SWITCH_MS) return true;
+        if (virtualViewId == handledId && elapsed <= HOVER_TIMER_SAME_KEY_MS) return true;
         return elapsed <= HOVER_TIMER_ADJACENT_KEY_MS;
     }
 
-    /**
-     * Absorbs an injected raw touch tap on KeyboardView if a screen reader falls back to touch injection
-     * immediately after ACTION_HOVER_EXIT.
-     */
     public boolean consumeHoverOwnedTouch() {
-        if (!pendingHoverExitConsume) {
-            return false;
-        }
+        if (!pendingHoverExitConsume) return false;
         long elapsed = SystemClock.uptimeMillis() - lastHoverExitHandledMs;
         long window = lastHoverExitChangedLayout ? HOVER_TIMER_LAYOUT_SWITCH_MS : HOVER_TIMER_SAME_KEY_MS;
         clearHoverExitTimer();
@@ -280,9 +256,7 @@ public class SaiNawTouchHandler {
         sampleY[sampleHead] = rawY;
         sampleTime[sampleHead] = eventTime;
         sampleHead = (sampleHead + 1) % HOVER_SAMPLE_CAPACITY;
-        if (sampleCount < HOVER_SAMPLE_CAPACITY) {
-            sampleCount++;
-        }
+        if (sampleCount < HOVER_SAMPLE_CAPACITY) sampleCount++;
     }
 
     private boolean isSwipeOrEdgeExit(float rawX, float rawY, long exitTime, View hostView) {
@@ -290,22 +264,16 @@ public class SaiNawTouchHandler {
         if (hostView != null) {
             int width = hostView.getWidth();
             int height = hostView.getHeight();
-            if ((width > 0 && rawX > width) || (height > 0 && rawY > height)) {
-                return true;
-            }
+            if ((width > 0 && rawX > width) || (height > 0 && rawY > height)) return true;
         }
-
         if (sampleCount == 0) return false;
 
         int latestIdx = (sampleHead - 1 + HOVER_SAMPLE_CAPACITY) % HOVER_SAMPLE_CAPACITY;
         int refIdx = latestIdx;
         for (int i = 0; i < sampleCount; i++) {
             int idx = (sampleHead - 1 - i + HOVER_SAMPLE_CAPACITY) % HOVER_SAMPLE_CAPACITY;
-            if (exitTime - sampleTime[idx] <= RECENT_MOTION_WINDOW_MS) {
-                refIdx = idx;
-            } else {
-                break;
-            }
+            if (exitTime - sampleTime[idx] <= RECENT_MOTION_WINDOW_MS) refIdx = idx;
+            else break;
         }
 
         float recentDx = rawX - sampleX[refIdx];
@@ -320,42 +288,25 @@ public class SaiNawTouchHandler {
 
         if (rawY < topRowZonePx
                 && (recentDy < -topRowUpwardPx || (keysVisitedInSession >= 2 && totalDy < -topRowTotalUpwardPx))
-                && dwellOnExitKey < 180L) {
-            return true;
-        }
+                && dwellOnExitKey < 180L) return true;
 
-        if (recentDy < -strongUpwardSwipePx) {
-            return true;
-        }
-        if (recentDy < -moderateUpwardSwipePx && dwellOnExitKey < MIN_DWELL_AFTER_UPWARD_SWIPE_MS) {
-            return true;
-        }
+        if (recentDy < -strongUpwardSwipePx) return true;
+        if (recentDy < -moderateUpwardSwipePx && dwellOnExitKey < MIN_DWELL_AFTER_UPWARD_SWIPE_MS) return true;
         if (totalDuration < FAST_SWIPE_MAX_DURATION_MS
                 && totalDy < -fastUpwardTotalPx
-                && Math.abs(totalDy) >= Math.abs(totalDx)) {
-            return true;
-        }
+                && Math.abs(totalDy) >= Math.abs(totalDx)) return true;
 
-        if (recentDist > strongSlideDistPx) {
-            return true;
-        }
-        if (recentDist > fastSlideDistPx && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS) {
-            return true;
-        }
+        if (recentDist > strongSlideDistPx) return true;
+        if (recentDist > fastSlideDistPx && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS) return true;
+
         float speedDpPerSec = (recentDist / density) * 1000f / recentDt;
         if (recentDist > flickMinDistPx
                 && speedDpPerSec > FLICK_SPEED_DP_PER_SEC
-                && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS) {
-            return true;
-        }
+                && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS) return true;
 
-        if (keysVisitedInSession >= 3
+        return keysVisitedInSession >= 3
                 && totalDuration < FAST_SWIPE_MAX_DURATION_MS
-                && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS) {
-            return true;
-        }
-
-        return false;
+                && dwellOnExitKey < MIN_DWELL_AFTER_FAST_SLIDE_MS;
     }
 
     public void handleHover(MotionEvent event) {
@@ -408,31 +359,13 @@ public class SaiNawTouchHandler {
                     cancelAllLongPress();
                     lastHoverKeyIndex = newKeyIndex;
                     lastKeyEnterTime = eventTime;
-                    if (newKeyIndex >= 0) {
-                        keysVisitedInSession++;
-                    }
+                    if (newKeyIndex >= 0) keysVisitedInSession++;
 
                     if (newKeyIndex >= 0 && newKeyIndex < keys.size()) {
                         Keyboard.Key key = keys.get(newKeyIndex);
-                        if (key != null && key.codes != null && key.codes.length > 0) {
-                            long now = SystemClock.uptimeMillis();
-                            if (now - lastFocusHapticTime >= FOCUS_HAPTIC_THROTTLE_MS) {
-                                lastFocusHapticTime = now;
-                                feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_FOCUS);
-                            }
-
-                            int code = key.codes[0];
-                            if (code == 32) handler.postDelayed(spaceLongPressTask, 1500);
-                            else if (code == -5) handler.postDelayed(deleteStartTask, 1200);
-                            else if (code == -1) handler.postDelayed(shiftLongPressTask, 1200);
-                            else if (code == -4) handler.postDelayed(enterLongPressTask, 3000);
-                            else {
-                                int resolvedEmojiCode = resolveEmojiCode(key);
-                                if (resolvedEmojiCode != 0) {
-                                    currentEmojiCode = resolvedEmojiCode;
-                                    handler.postDelayed(emojiLongPressTask, 1000);
-                                }
-                            }
+                        if (SaiNawLayoutManager.isValidKey(key)) {
+                            feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_FOCUS);
+                            scheduleLongPress(key, key.codes[0], 1200L);
                         }
                     }
                 }
@@ -448,23 +381,17 @@ public class SaiNawTouchHandler {
                 resetHoverTracking();
 
                 if (suppressAsSwipe || keyY < -12) {
-                    if (exitKeyIndex >= 0) {
-                        armHoverExitTimer(exitKeyIndex, false);
-                    }
+                    if (exitKeyIndex >= 0) armHoverExitTimer(exitKeyIndex, false);
                     service.stopSpeech();
                     return;
                 }
-
                 if (wasLongPress) {
-                    if (exitKeyIndex >= 0) {
-                        armHoverExitTimer(exitKeyIndex, false);
-                    }
+                    if (exitKeyIndex >= 0) armHoverExitTimer(exitKeyIndex, false);
                     return;
                 }
-
                 if (exitKeyIndex >= 0 && exitKeyIndex < keys.size()) {
                     Keyboard.Key key = keys.get(exitKeyIndex);
-                    if (key != null && key.codes != null && key.codes.length > 0 && key.codes[0] != -100) {
+                    if (SaiNawLayoutManager.isValidKey(key)) {
                         int code = key.codes[0];
                         armHoverExitTimer(exitKeyIndex, isLayoutChangingKey(code));
                         feedbackManager.playHaptic(SaiNawFeedbackManager.HAPTIC_TYPE);
@@ -474,21 +401,6 @@ public class SaiNawTouchHandler {
                 }
                 break;
         }
-    }
-
-    private int resolveEmojiCode(Keyboard.Key key) {
-        if (key == null || key.codes == null || key.codes.length == 0) return 0;
-        int code = key.codes[0];
-        if (emojiManager != null && emojiManager.hasDescription(code)) {
-            return code;
-        }
-        if (key.label != null && key.label.length() > 0 && emojiManager != null) {
-            int labelCode = Character.codePointAt(key.label, 0);
-            if (emojiManager.hasDescription(labelCode)) {
-                return labelCode;
-            }
-        }
-        return 0;
     }
 
     public void cancelAllLongPress() {
@@ -507,7 +419,6 @@ public class SaiNawTouchHandler {
         lastHoverKeyIndex = -1;
         resetHoverTracking();
         cancelAllLongPress();
-        // Keep pendingHoverExitConsume armed so Switch Language (-101) follow-up click is still absorbed.
     }
 }
 

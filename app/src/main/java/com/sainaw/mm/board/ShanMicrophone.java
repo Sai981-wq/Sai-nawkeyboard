@@ -1,179 +1,213 @@
 package com.sainaw.mm.board;
 
+import android.annotation.SuppressLint;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AudioEffect;
+import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
 
-/** PCM16 mono microphone capture. Platform echo processing is best-effort, never a privacy guarantee. */
 final class ShanMicrophone {
-    private ShanMicrophone() { }
+    private static final class EffectSetup {
+        final AudioEffect effect;
+        final String state;
 
-    interface Platform {
-        int minBufferSize(int rate);
-        Recorder createRecorder(int source, int rate, int bufferBytes);
-        Effect createAec(int sessionId);
-        Effect createNoiseSuppressor(int sessionId);
-    }
-    interface Recorder {
-        boolean initialized();
-        int sessionId();
-        void start();
-        int read(byte[] data, int offset, int count);
-        void stop();
-        void release();
-    }
-    interface Effect { void enable(); void release(); }
-
-    static ShanVoiceInput.CaptureDevice create(int rate) {
-        return create(rate, new AndroidPlatform());
+        EffectSetup(AudioEffect effect, String state) {
+            this.effect = effect;
+            this.state = state;
+        }
     }
 
-    /** Package-private seam allows source/effect/lifecycle tests without real audio hardware. */
-    static ShanVoiceInput.CaptureDevice create(int rate, Platform platform) {
+    private final int rate;
+    private final int bufferBytes;
+    private final int[] sources;
+    private final boolean enableAgc;
+
+    private int sourceIndex;
+    private volatile AudioRecord activeRecorder;
+    private AudioRecord recorder;
+    private NoiseSuppressor noiseSuppressor;
+    private AcousticEchoCanceler echoCanceler;
+    private AutomaticGainControl automaticGainControl;
+
+    private int audioSource = -1;
+    private String noiseSuppressorState = "unavailable";
+    private String echoCancelerState = "unavailable";
+    private String automaticGainControlState = "unavailable";
+    private boolean started;
+    private boolean released;
+
+    private ShanMicrophone(int rate, int bufferBytes, int[] sources, int sourceIndex,
+                           boolean enableAgc, AudioRecord recorder) {
+        this.rate = rate;
+        this.bufferBytes = bufferBytes;
+        this.sources = sources;
+        this.sourceIndex = sourceIndex;
+        this.enableAgc = enableAgc;
+        this.recorder = recorder;
+        this.activeRecorder = recorder;
+        this.audioSource = sources[sourceIndex];
+        attachEffects(recorder.getAudioSessionId());
+    }
+
+    @SuppressLint("MissingPermission")
+    static ShanMicrophone open(int rate, int[] sources, int minBufferFloorBytes, boolean enableAgc) {
         if (rate <= 0) throw new IllegalArgumentException("rate must be positive");
-        int min = platform.minBufferSize(rate);
-        if (min <= 0) throw new IllegalStateException("Unsupported audio format");
-        int bufferBytes = Math.max(min, rate / 5 * 2);
-        int[] sources = { MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC };
+        if (sources == null || sources.length == 0) {
+            throw new IllegalArgumentException("sources must not be empty");
+        }
+        int minBuffer = AudioRecord.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufferBytes = Math.max(minBufferFloorBytes, minBuffer > 0 ? minBuffer * 2 : minBufferFloorBytes);
+
         RuntimeException lastFailure = null;
         for (int i = 0; i < sources.length; i++) {
+            AudioRecord candidate = null;
             try {
-                Recorder recorder = createRecorder(platform, sources[i], rate, bufferBytes);
-                EffectBundle effects = attachEffects(platform, recorder.sessionId(), sources[i]);
-                return new Device(platform, rate, bufferBytes, sources, i, recorder, effects);
-            } catch (RuntimeException failure) { lastFailure = failure; }
+                candidate = createInitializedRecord(sources[i], rate, bufferBytes);
+                return new ShanMicrophone(rate, bufferBytes, sources, i, enableAgc, candidate);
+            } catch (RuntimeException failure) {
+                lastFailure = failure;
+                releaseRecordQuietly(candidate);
+            }
         }
         throw lastFailure != null ? lastFailure : new IllegalStateException("Unable to create AudioRecord");
     }
 
-    private static Recorder createRecorder(Platform platform, int source, int rate, int bufferBytes) {
-        Recorder recorder = null;
+    @SuppressLint("MissingPermission")
+    private static AudioRecord createInitializedRecord(int source, int rate, int bufferBytes) {
+        AudioRecord record = new AudioRecord(
+                source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes);
+        if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+            releaseRecordQuietly(record);
+            throw new IllegalStateException("AudioRecord not initialized");
+        }
+        return record;
+    }
+
+    private void attachEffects(int sessionId) {
+        EffectSetup ns = setupEffect(
+                () -> NoiseSuppressor.isAvailable() ? NoiseSuppressor.create(sessionId) : null,
+                NoiseSuppressor.isAvailable(), true);
+        noiseSuppressor = (NoiseSuppressor) ns.effect;
+        noiseSuppressorState = ns.state;
+
+        EffectSetup aec = setupEffect(
+                () -> AcousticEchoCanceler.isAvailable() ? AcousticEchoCanceler.create(sessionId) : null,
+                AcousticEchoCanceler.isAvailable(), true);
+        echoCanceler = (AcousticEchoCanceler) aec.effect;
+        echoCancelerState = aec.state;
+
+        EffectSetup agc = setupEffect(
+                () -> AutomaticGainControl.isAvailable() ? AutomaticGainControl.create(sessionId) : null,
+                AutomaticGainControl.isAvailable(), enableAgc);
+        automaticGainControl = (AutomaticGainControl) agc.effect;
+        automaticGainControlState = agc.state;
+    }
+
+    private interface EffectCreator {
+        AudioEffect create();
+    }
+
+    private static EffectSetup setupEffect(EffectCreator creator, boolean available, boolean enable) {
+        if (!available) return new EffectSetup(null, "unavailable");
+        AudioEffect effect = null;
         try {
-            recorder = platform.createRecorder(source, rate, bufferBytes);
-            if (recorder == null || !recorder.initialized()) throw new IllegalStateException("AudioRecord not initialized");
-            return recorder;
-        } catch (RuntimeException failure) {
-            if (recorder != null) safeReleaseRecorder(recorder);
-            throw failure;
+            effect = creator.create();
+            if (effect == null) return new EffectSetup(null, "create_failed");
+            int res = effect.setEnabled(enable);
+            boolean ok = res == AudioEffect.SUCCESS && effect.getEnabled() == enable;
+            if (!ok) {
+                releaseEffectQuietly(effect);
+                return new EffectSetup(null, enable ? "enable_failed" : "disable_failed");
+            }
+            return new EffectSetup(effect, enable ? "enabled" : "disabled");
+        } catch (RuntimeException | LinkageError ignored) {
+            releaseEffectQuietly(effect);
+            return new EffectSetup(null, "error");
         }
     }
 
-    private static EffectBundle attachEffects(Platform p, int session, int source) {
-        EffectBundle bundle = new EffectBundle();
-        bundle.add(createEffect(() -> p.createAec(session)));
-        if (source != MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            bundle.add(createEffect(() -> p.createNoiseSuppressor(session)));
-        return bundle;
-    }
-    private interface EffectCreator { Effect create(); }
-    private static Effect createEffect(EffectCreator creator) {
-        Effect effect = null;
-        try { effect = creator.create(); if (effect != null) effect.enable(); return effect; }
-        catch (RuntimeException | LinkageError ignored) {
-            if (effect != null) safeReleaseEffect(effect);
-            return null;
+    synchronized void start() {
+        if (released) throw new IllegalStateException("Capture device released");
+        RuntimeException lastFailure = null;
+        while (sourceIndex < sources.length) {
+            try {
+                if (recorder == null) {
+                    recorder = createInitializedRecord(sources[sourceIndex], rate, bufferBytes);
+                    activeRecorder = recorder;
+                    audioSource = sources[sourceIndex];
+                    attachEffects(recorder.getAudioSessionId());
+                }
+                recorder.startRecording();
+                if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("AudioRecord failed to start");
+                }
+                started = true;
+                return;
+            } catch (RuntimeException failure) {
+                lastFailure = failure;
+                releaseCurrent();
+                sourceIndex++;
+            }
         }
+        released = true;
+        throw lastFailure != null ? lastFailure : new IllegalStateException("Unable to start AudioRecord");
     }
 
-    private static final class EffectBundle {
-        private final java.util.ArrayList<Effect> effects = new java.util.ArrayList<>();
-        void add(Effect effect) { if (effect != null) effects.add(effect); }
-        void release() { for (Effect effect : effects) safeReleaseEffect(effect); effects.clear(); }
+    int read(byte[] data, int offset, int count) {
+        AudioRecord record = activeRecorder;
+        return record != null ? record.read(data, offset, count) : AudioRecord.ERROR_INVALID_OPERATION;
     }
-    private static void safeReleaseEffect(Effect effect) {
+
+    synchronized void stop() {
+        if (!started || released || recorder == null) return;
+        try {
+            if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop();
+            }
+        } catch (RuntimeException ignored) { }
+        started = false;
+    }
+
+    synchronized void release() {
+        if (released) return;
+        releaseCurrent();
+        released = true;
+    }
+
+    private void releaseCurrent() {
+        activeRecorder = null;
+        releaseEffectQuietly(noiseSuppressor);
+        releaseEffectQuietly(echoCanceler);
+        releaseEffectQuietly(automaticGainControl);
+        noiseSuppressor = null;
+        echoCanceler = null;
+        automaticGainControl = null;
+        releaseRecordQuietly(recorder);
+        recorder = null;
+        started = false;
+    }
+
+    private static void releaseEffectQuietly(AudioEffect effect) {
+        if (effect == null) return;
         try { effect.release(); } catch (RuntimeException | LinkageError ignored) { }
     }
 
-    private static final class Device implements ShanVoiceInput.CaptureDevice {
-        private final Platform platform;
-        private final int rate, bufferBytes;
-        private final int[] sources;
-        private int sourceIndex;
-        private Recorder recorder;
-        private EffectBundle effects;
-        private boolean started, released;
-        Device(Platform platform, int rate, int bufferBytes, int[] sources, int sourceIndex,
-               Recorder recorder, EffectBundle effects) {
-            this.platform = platform; this.rate = rate; this.bufferBytes = bufferBytes;
-            this.sources = sources; this.sourceIndex = sourceIndex; this.recorder = recorder; this.effects = effects;
-        }
-        @Override public synchronized void start() {
-            if (released) throw new IllegalStateException("Capture device released");
-            RuntimeException lastFailure = null;
-            while (sourceIndex < sources.length) {
-                try {
-                    if (recorder == null) {
-                        recorder = createRecorder(platform, sources[sourceIndex], rate, bufferBytes);
-                        effects = attachEffects(platform, recorder.sessionId(), sources[sourceIndex]);
-                    }
-                    recorder.start(); started = true; return;
-                } catch (RuntimeException failure) {
-                    lastFailure = failure;
-                    releaseCurrent();
-                    sourceIndex++;
-                }
+    private static void releaseRecordQuietly(AudioRecord record) {
+        if (record == null) return;
+        try {
+            if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop();
             }
-            released = true;
-            throw lastFailure != null ? lastFailure : new IllegalStateException("Unable to start AudioRecord");
-        }
-        @Override public int read(byte[] data, int offset, int count) { return recorder.read(data, offset, count); }
-        @Override public synchronized void stop() {
-            if (started && !released) { try { recorder.stop(); } catch (RuntimeException ignored) { } started = false; }
-        }
-        @Override public synchronized void release() { if (!released) { releaseCurrent(); released = true; } }
-        private void releaseCurrent() {
-            if (effects != null) effects.release();
-            if (recorder != null) safeReleaseRecorder(recorder);
-            effects = null; recorder = null; started = false;
-        }
-    }
-    private static void safeReleaseRecorder(Recorder recorder) {
-        try { recorder.stop(); } catch (RuntimeException ignored) { }
-        try { recorder.release(); } catch (RuntimeException ignored) { }
+        } catch (RuntimeException ignored) { }
+        try { record.release(); } catch (RuntimeException ignored) { }
     }
 
-    private static final class AndroidPlatform implements Platform {
-        @Override public int minBufferSize(int rate) {
-            return AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        }
-        @Override public Recorder createRecorder(int source, int rate, int bufferBytes) {
-            AudioRecord audio = new AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, bufferBytes);
-            return new Recorder() {
-                public boolean initialized() { return audio.getState() == AudioRecord.STATE_INITIALIZED; }
-                public int sessionId() { return audio.getAudioSessionId(); }
-                public void start() {
-                    audio.startRecording();
-                    if (audio.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
-                        throw new IllegalStateException("AudioRecord failed to start");
-                }
-                public int read(byte[] data, int offset, int count) { return audio.read(data, offset, count); }
-                public void stop() { audio.stop(); }
-                public void release() { audio.release(); }
-            };
-        }
-        @Override public Effect createAec(int sessionId) {
-            try {
-                if (!AcousticEchoCanceler.isAvailable()) return null;
-                AcousticEchoCanceler effect = AcousticEchoCanceler.create(sessionId);
-                return effect == null ? null : new Effect() {
-                    public void enable() { if (effect.setEnabled(true) != android.media.audiofx.AudioEffect.SUCCESS) throw new IllegalStateException("AEC enable failed"); }
-                    public void release() { effect.release(); }
-                };
-            } catch (RuntimeException | LinkageError ignored) { return null; }
-        }
-        @Override public Effect createNoiseSuppressor(int sessionId) {
-            try {
-                if (!NoiseSuppressor.isAvailable()) return null;
-                NoiseSuppressor effect = NoiseSuppressor.create(sessionId);
-                return effect == null ? null : new Effect() {
-                    public void enable() { if (effect.setEnabled(true) != android.media.audiofx.AudioEffect.SUCCESS) throw new IllegalStateException("NS enable failed"); }
-                    public void release() { effect.release(); }
-                };
-            } catch (RuntimeException | LinkageError ignored) { return null; }
-        }
-    }
+    int getAudioSource() { return audioSource; }
+    String getNoiseSuppressorState() { return noiseSuppressorState; }
+    String getEchoCancelerState() { return echoCancelerState; }
+    String getAutomaticGainControlState() { return automaticGainControlState; }
 }
+

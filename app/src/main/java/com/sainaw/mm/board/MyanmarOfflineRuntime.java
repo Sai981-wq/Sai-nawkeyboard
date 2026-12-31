@@ -46,7 +46,6 @@ final class MyanmarOfflineRuntime {
     private static final Object INSTANCE_LOCK = new Object();
     private static volatile MyanmarOfflineRuntime instance;
 
-    private static final Pattern MYANMAR_CHAR_CHECK = Pattern.compile("[\\u1000-\\u109F\\uAA60-\\uAA7F\\uA9E0-\\uA9FF]");
     private static final Pattern MYANMAR_INTER_SPACE = Pattern.compile(
             "(?<=[\\u1000-\\u109F\\uAA60-\\uAA7F\\uA9E0-\\uA9FF])[\\t \\u00A0]+(?=[\\u1000-\\u109F\\uAA60-\\uAA7F\\uA9E0-\\uA9FF])");
     private static final Pattern MYANMAR_PUNCT_SPACE = Pattern.compile("[\\t \\u00A0]+(?=[\\u104A\\u104B])");
@@ -143,15 +142,6 @@ final class MyanmarOfflineRuntime {
             }
             return out.toString();
         }
-
-        String toDisplayValue() {
-            StringBuilder out = new StringBuilder();
-            for (int i = 0; i < 4; i++) {
-                if (i > 0) out.append("  ");
-                out.append(i + 1).append(": ").append(decodeMs[i]).append(" ms");
-            }
-            return out.toString();
-        }
     }
 
     private static final class LoadResult {
@@ -186,26 +176,23 @@ final class MyanmarOfflineRuntime {
         return session != null;
     }
 
-    File getModelFile() {
-        return modelFile;
-    }
-
-    File getVerifiedMarkerFile() {
-        return markerFile;
-    }
-
-    long prepare(int threads) throws ModelException {
-        int requestedThreads = Math.max(1, Math.min(4, threads));
-        OrtSession oldSession = null;
+    private LoadResult acquireSession(int requestedThreads, boolean markBusy) throws ModelException {
+        OrtSession oldSession;
         synchronized (lock) {
             waitForPendingLoadLocked();
             if (busy || importing) {
-                throw new ModelException("ENGINE_BUSY", -25, "A model decode or import is still running.");
+                throw new ModelException("ENGINE_BUSY", markBusy ? -31 : -25,
+                        "A model decode or import is still running.");
             }
             cancelIdleReleaseLocked();
             if (session != null && loadedThreads == requestedThreads) {
-                scheduleIdleReleaseLocked();
-                return 0L;
+                if (markBusy) {
+                    releasePending = false;
+                    busy = true;
+                } else {
+                    scheduleIdleReleaseLocked();
+                }
+                return new LoadResult(session, 0L);
             }
             oldSession = session;
             session = null;
@@ -214,13 +201,13 @@ final class MyanmarOfflineRuntime {
             releasePending = false;
         }
         closeSessionQuietly(oldSession);
+
         boolean completed = false;
         OrtSession toClose = null;
         boolean throwRemoved = false;
-        long loadMs = 0L;
+        LoadResult result = null;
         try {
             LoadResult loaded = loadSessionInternal(requestedThreads);
-            loadMs = loaded.loadMs;
             synchronized (lock) {
                 loading = false;
                 if (removePending) {
@@ -228,13 +215,16 @@ final class MyanmarOfflineRuntime {
                     releasePending = false;
                     toClose = loaded.session;
                     throwRemoved = true;
-                } else if (releasePending) {
+                } else if (!markBusy && releasePending) {
                     releasePending = false;
                     toClose = loaded.session;
+                    result = new LoadResult(null, loaded.loadMs);
                 } else {
                     session = loaded.session;
                     loadedThreads = requestedThreads;
-                    scheduleIdleReleaseLocked();
+                    if (markBusy) busy = true;
+                    else scheduleIdleReleaseLocked();
+                    result = loaded;
                 }
                 lock.notifyAll();
             }
@@ -253,7 +243,11 @@ final class MyanmarOfflineRuntime {
         if (throwRemoved) {
             throw new ModelException("MODEL_REMOVED", -40, "Model was removed while loading.");
         }
-        return loadMs;
+        return result;
+    }
+
+    long prepare(int threads) throws ModelException {
+        return acquireSession(Math.max(1, Math.min(4, threads)), false).loadMs;
     }
 
     void importModel(Uri uri, ImportProgress progress) throws ModelException {
@@ -298,17 +292,20 @@ final class MyanmarOfflineRuntime {
                     String.format(Locale.US, "Need at least %d bytes of available storage; found %d bytes.",
                             EXPECTED_MODEL_SIZE + STORAGE_HEADROOM, available));
         }
+
         File part = new File(modelDir, "freococo-int8.onnx.importing");
         File markerPart = new File(modelDir, ".verified.importing");
         File backup = new File(modelDir, "freococo-int8.onnx.previous");
         if (part.exists() && !part.delete()) {
             throw new ModelException("IMPORT_TEMP_CLEANUP", -15, "Unable to clear a previous incomplete import.");
         }
+
         MessageDigest digest = newSha256();
         long copied = 0L;
         long lastReported = 0L;
         Log.i(TAG, "stage=import_start expected_bytes=" + EXPECTED_MODEL_SIZE
                 + (bundledAsset ? " source=bundled_asset" : " uri=" + uri.getScheme()));
+
         try (InputStream input = bundledAsset ? appContext.getAssets().open("freococo-int8.onnx")
                 : appContext.getContentResolver().openInputStream(uri);
              FileOutputStream output = new FileOutputStream(part, false)) {
@@ -338,19 +335,23 @@ final class MyanmarOfflineRuntime {
             throw e;
         } catch (Exception e) {
             deleteQuietly(part);
-            throw new ModelException("IMPORT_READ", -17, "Unable to read the selected model: " + safeMessage(e), e);
+            throw new ModelException("IMPORT_READ", -17,
+                    "Unable to read the selected model: " + KeyboardUtils.safeMessage(e), e);
         }
+
         if (copied != EXPECTED_MODEL_SIZE) {
             deleteQuietly(part);
             throw new ModelException("MODEL_SIZE_MISMATCH", -18,
                     String.format(Locale.US, "Expected %d bytes, received %d bytes.", EXPECTED_MODEL_SIZE, copied));
         }
+
         String actualHash = toHex(digest.digest());
         if (!EXPECTED_MODEL_SHA256.equals(actualHash)) {
             deleteQuietly(part);
             throw new ModelException("MODEL_SHA256_MISMATCH", -19,
                     "SHA-256 mismatch. Expected " + EXPECTED_MODEL_SHA256 + ", received " + actualHash + ".");
         }
+
         Log.i(TAG, "stage=import_verified bytes=" + copied + " sha256=" + actualHash);
         part.setLastModified(System.currentTimeMillis());
         if (backup.exists()) deleteQuietly(backup);
@@ -364,26 +365,21 @@ final class MyanmarOfflineRuntime {
             deleteQuietly(part);
             throw new ModelException("MODEL_ATOMIC_RENAME", -21, "Unable to atomically install the verified model.");
         }
+
         String marker = markerContents(modelFile);
         try (FileOutputStream output = new FileOutputStream(markerPart, false)) {
             output.write(marker.getBytes(StandardCharsets.UTF_8));
             output.getFD().sync();
         } catch (IOException e) {
-            deleteQuietly(modelFile);
-            if (hadOld) backup.renameTo(modelFile);
-            deleteQuietly(markerPart);
+            rollbackModel(backup, hadOld, markerPart);
             throw new ModelException("MARKER_WRITE", -22, "Unable to write the model verification marker.", e);
         }
         if (markerFile.exists() && !markerFile.delete()) {
-            deleteQuietly(modelFile);
-            if (hadOld) backup.renameTo(modelFile);
-            deleteQuietly(markerPart);
+            rollbackModel(backup, hadOld, markerPart);
             throw new ModelException("MARKER_REPLACE", -23, "Unable to replace the model verification marker.");
         }
         if (!markerPart.renameTo(markerFile)) {
-            deleteQuietly(modelFile);
-            if (hadOld) backup.renameTo(modelFile);
-            deleteQuietly(markerPart);
+            rollbackModel(backup, hadOld, markerPart);
             throw new ModelException("MARKER_ATOMIC_RENAME", -24, "Unable to atomically install the verification marker.");
         }
         deleteQuietly(backup);
@@ -393,72 +389,17 @@ final class MyanmarOfflineRuntime {
         Log.i(TAG, "stage=import_complete bytes=" + copied + " sha256=" + actualHash + " marker=" + markerFile.getName());
     }
 
+    private void rollbackModel(File backup, boolean hadOld, File markerPart) {
+        deleteQuietly(modelFile);
+        if (hadOld) backup.renameTo(modelFile);
+        deleteQuietly(markerPart);
+    }
+
     InferenceResult transcribe(float[] samples, int threads) throws ModelException {
         if (samples == null || samples.length == 0) {
             throw new ModelException("AUDIO_EMPTY", -30, "No audio samples were provided.");
         }
-        int requestedThreads = Math.max(1, Math.min(4, threads));
-        OrtSession localSession = null;
-        OrtSession oldSession = null;
-        long loadMs = 0L;
-        boolean needLoad = false;
-        synchronized (lock) {
-            waitForPendingLoadLocked();
-            if (busy || importing) {
-                throw new ModelException("ENGINE_BUSY", -31, "Another model inference or import is already running.");
-            }
-            cancelIdleReleaseLocked();
-            releasePending = false;
-            if (session != null && loadedThreads == requestedThreads) {
-                busy = true;
-                localSession = session;
-            } else {
-                oldSession = session;
-                session = null;
-                loadedThreads = 0;
-                loading = true;
-                needLoad = true;
-            }
-        }
-        if (needLoad) {
-            closeSessionQuietly(oldSession);
-            boolean completed = false;
-            OrtSession toClose = null;
-            boolean throwRemoved = false;
-            try {
-                LoadResult loaded = loadSessionInternal(requestedThreads);
-                loadMs = loaded.loadMs;
-                synchronized (lock) {
-                    loading = false;
-                    if (removePending) {
-                        handleDeferredRemoveLocked();
-                        releasePending = false;
-                        toClose = loaded.session;
-                        throwRemoved = true;
-                    } else {
-                        session = loaded.session;
-                        loadedThreads = requestedThreads;
-                        busy = true;
-                        localSession = loaded.session;
-                    }
-                    lock.notifyAll();
-                }
-                completed = true;
-            } finally {
-                if (!completed) {
-                    synchronized (lock) {
-                        loading = false;
-                        if (removePending) handleDeferredRemoveLocked();
-                        releasePending = false;
-                        lock.notifyAll();
-                    }
-                }
-            }
-            if (throwRemoved) {
-                closeSessionQuietly(toClose);
-                throw new ModelException("MODEL_REMOVED", -40, "Model was removed while loading.");
-            }
-        }
+        LoadResult acquired = acquireSession(Math.max(1, Math.min(4, threads)), true);
         long decodeStart = SystemClock.elapsedRealtime();
         try {
             ByteBuffer bytes = ByteBuffer.allocateDirect(samples.length * 4).order(ByteOrder.nativeOrder());
@@ -470,7 +411,7 @@ final class MyanmarOfflineRuntime {
             try (OnnxTensor input = OnnxTensor.createTensor(environment, floats,
                     new long[]{1L, samples.length})) {
                 inputs.put("audio", input);
-                try (OrtSession.Result results = localSession.run(inputs)) {
+                try (OrtSession.Result results = acquired.session.run(inputs)) {
                     OnnxValue value = results.get(0);
                     text = decode(value.getValue());
                 }
@@ -478,38 +419,39 @@ final class MyanmarOfflineRuntime {
             long decodeMs = SystemClock.elapsedRealtime() - decodeStart;
             Log.i(TAG, "stage=inference_complete return_code=0 samples=" + samples.length
                     + " frames_text_chars=" + text.codePointCount(0, text.length()) + " decode_ms=" + decodeMs);
-            return new InferenceResult(text, loadMs, decodeMs, 0);
+            return new InferenceResult(text, acquired.loadMs, decodeMs, 0);
         } catch (OrtException e) {
             String code = "ORT_" + e.getCode().name();
-            Log.e(TAG, "stage=inference_error return_code=" + code + " message=" + safeMessage(e), e);
-            throw new ModelException(code, -32, safeMessage(e), e);
+            Log.e(TAG, "stage=inference_error return_code=" + code + " message=" + KeyboardUtils.safeMessage(e), e);
+            throw new ModelException(code, -32, KeyboardUtils.safeMessage(e), e);
         } catch (ModelException e) {
-            Log.e(TAG, "stage=inference_error return_code=" + e.code + " message=" + safeMessage(e), e);
+            Log.e(TAG, "stage=inference_error return_code=" + e.code + " message=" + KeyboardUtils.safeMessage(e), e);
             throw e;
         } catch (RuntimeException | LinkageError e) {
             String code = "DECODE_" + e.getClass().getSimpleName();
-            Log.e(TAG, "stage=inference_error return_code=" + code + " message=" + safeMessage(e), e);
-            throw new ModelException(code, -33, safeMessage(e), e);
+            Log.e(TAG, "stage=inference_error return_code=" + code + " message=" + KeyboardUtils.safeMessage(e), e);
+            throw new ModelException(code, -33, KeyboardUtils.safeMessage(e), e);
         } finally {
             finishRun();
         }
     }
 
-    InferenceResult testModel(int threads) throws ModelException {
+    private static float[] createSyntheticTone() {
         float[] test = new float[16000];
         for (int i = 0; i < test.length; i++) {
             test[i] = (float) (0.035 * Math.sin(2.0 * Math.PI * 220.0 * i / 16000.0));
         }
-        return transcribe(test, threads);
+        return test;
+    }
+
+    InferenceResult testModel(int threads) throws ModelException {
+        return transcribe(createSyntheticTone(), threads);
     }
 
     BenchmarkResult benchmarkThreads() throws ModelException {
         long[] loads = new long[4];
         long[] decodes = new long[4];
-        float[] test = new float[16000];
-        for (int i = 0; i < test.length; i++) {
-            test[i] = (float) (0.035 * Math.sin(2.0 * Math.PI * 220.0 * i / 16000.0));
-        }
+        float[] test = createSyntheticTone();
         for (int i = 0; i < 4; i++) {
             InferenceResult result = transcribe(test, i + 1);
             loads[i] = result.loadMs;
@@ -586,9 +528,8 @@ final class MyanmarOfflineRuntime {
             valid = hasVerifiedModel();
             if (valid) verifiedInMemory = true;
         }
-        if (!valid) {
-            importModelInternal(null, null);
-        }
+        if (!valid) importModelInternal(null, null);
+
         if (!modelFile.isFile()) {
             throw new ModelException("MODEL_NOT_IMPORTED", -40,
                     "Model not found. Import the audited .onnx file in Offline Myanmar settings.");
@@ -598,45 +539,37 @@ final class MyanmarOfflineRuntime {
             throw new ModelException("MODEL_SIZE_CHANGED", -41,
                     "Installed model size no longer matches the audited file; import it again.");
         }
+
         try {
             if (idToToken == null) idToToken = readVocabulary();
             if (environment == null) environment = OrtEnvironment.getEnvironment();
             String ortVersion = environment.getVersion();
             OrtSession created = null;
+
             if (hasValidOptModel(ortVersion)) {
-                try {
-                    OrtSession.SessionOptions optOptions = createBaseOptions(threads,
-                            OrtSession.SessionOptions.OptLevel.NO_OPT);
-                    try {
-                        created = createAndValidateSession(environment, optModelFile.getAbsolutePath(), optOptions);
-                        Log.i(TAG, "stage=model_load_cache_hit opt_bytes=" + optModelFile.length());
-                    } finally {
-                        optOptions.close();
-                    }
+                try (OrtSession.SessionOptions optOptions = createBaseOptions(threads,
+                        OrtSession.SessionOptions.OptLevel.NO_OPT)) {
+                    created = createAndValidateSession(environment, optModelFile.getAbsolutePath(), optOptions);
+                    Log.i(TAG, "stage=model_load_cache_hit opt_bytes=" + optModelFile.length());
                 } catch (OrtException | RuntimeException | LinkageError e) {
-                    Log.w(TAG, "stage=opt_cache_load_failed message=" + safeMessage(e), e);
+                    Log.w(TAG, "stage=opt_cache_load_failed message=" + KeyboardUtils.safeMessage(e), e);
                     deleteQuietly(optModelFile);
                     deleteQuietly(optMetaFile);
                     created = null;
                 }
             }
+
             if (created == null) {
-                boolean canCacheOpt = hasSpaceForOptModel();
                 File optPart = new File(modelDir, "freococo-int8.opt.tmp.onnx");
-                if (canCacheOpt) {
+                if (hasSpaceForOptModel()) {
                     deleteQuietly(optPart);
-                    try {
-                        OrtSession.SessionOptions options = createBaseOptions(threads,
-                                OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                        try {
-                            options.setOptimizedModelFilePath(optPart.getAbsolutePath());
-                            created = createAndValidateSession(environment, modelFile.getAbsolutePath(), options);
-                        } finally {
-                            options.close();
-                        }
+                    try (OrtSession.SessionOptions options = createBaseOptions(threads,
+                            OrtSession.SessionOptions.OptLevel.ALL_OPT)) {
+                        options.setOptimizedModelFilePath(optPart.getAbsolutePath());
+                        created = createAndValidateSession(environment, modelFile.getAbsolutePath(), options);
                         persistOptModel(optPart, ortVersion);
                     } catch (OrtException | RuntimeException | LinkageError e) {
-                        Log.w(TAG, "stage=opt_cache_write_failed message=" + safeMessage(e), e);
+                        Log.w(TAG, "stage=opt_cache_write_failed message=" + KeyboardUtils.safeMessage(e), e);
                         deleteQuietly(optPart);
                         deleteQuietly(optModelFile);
                         deleteQuietly(optMetaFile);
@@ -644,28 +577,26 @@ final class MyanmarOfflineRuntime {
                     }
                 }
                 if (created == null) {
-                    OrtSession.SessionOptions fallbackOptions = createBaseOptions(threads,
-                            OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                    try {
+                    try (OrtSession.SessionOptions fallbackOptions = createBaseOptions(threads,
+                            OrtSession.SessionOptions.OptLevel.ALL_OPT)) {
                         created = createAndValidateSession(environment, modelFile.getAbsolutePath(), fallbackOptions);
-                    } finally {
-                        fallbackOptions.close();
                     }
                 }
             }
+
             long elapsed = SystemClock.elapsedRealtime() - start;
             Log.i(TAG, "stage=model_load_complete load_ms=" + elapsed + " threads=" + threads
                     + " runtime=" + ortVersion);
             return new LoadResult(created, elapsed);
         } catch (ModelException e) {
-            Log.e(TAG, "stage=model_load_error code=" + e.code + " message=" + safeMessage(e), e);
+            Log.e(TAG, "stage=model_load_error code=" + e.code + " message=" + KeyboardUtils.safeMessage(e), e);
             throw e;
         } catch (OrtException | IOException | RuntimeException | LinkageError e) {
             String code = e instanceof OrtException
                     ? "ORT_LOAD_" + ((OrtException) e).getCode().name()
                     : "MODEL_LOAD_" + e.getClass().getSimpleName();
-            Log.e(TAG, "stage=model_load_error code=" + code + " message=" + safeMessage(e), e);
-            throw new ModelException(code, -45, safeMessage(e), e);
+            Log.e(TAG, "stage=model_load_error code=" + code + " message=" + KeyboardUtils.safeMessage(e), e);
+            throw new ModelException(code, -45, KeyboardUtils.safeMessage(e), e);
         }
     }
 
@@ -692,8 +623,7 @@ final class MyanmarOfflineRuntime {
 
     private boolean hasSpaceForOptModel() {
         try {
-            long available = new StatFs(modelDir.getAbsolutePath()).getAvailableBytes();
-            return available >= EXPECTED_MODEL_SIZE + STORAGE_HEADROOM;
+            return new StatFs(modelDir.getAbsolutePath()).getAvailableBytes() >= EXPECTED_MODEL_SIZE + STORAGE_HEADROOM;
         } catch (RuntimeException e) {
             return false;
         }
@@ -774,10 +704,10 @@ final class MyanmarOfflineRuntime {
 
     static String normalizeDecodedText(String text) {
         if (text == null || text.isEmpty()) return "";
-        String cleaned = text.replace("\u200B", "").replace("\uFEFF", "");
+        String cleaned = KeyboardUtils.stripZwsp(text).replace("\uFEFF", "");
         String normalized = Normalizer.normalize(cleaned, Normalizer.Form.NFC)
                 .replaceAll("\\s+", " ").trim();
-        if (!MYANMAR_CHAR_CHECK.matcher(normalized).find()) return normalized;
+        if (!KeyboardUtils.containsMyanmarOrShanScript(normalized)) return normalized;
         normalized = MYANMAR_INTER_SPACE.matcher(normalized).replaceAll("");
         normalized = MYANMAR_PUNCT_SPACE.matcher(normalized).replaceAll("");
         normalized = ZERO_AS_WA.matcher(normalized).replaceAll("\u101D");
@@ -800,14 +730,10 @@ final class MyanmarOfflineRuntime {
 
     private String[] readVocabulary() throws IOException, ModelException {
         String json;
-        try (InputStream input = appContext.getAssets().open("myanmar_offline_vocab.json");
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[8192];
-            int count;
-            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
-            json = new String(output.toByteArray(), StandardCharsets.UTF_8);
+        try (InputStream input = appContext.getAssets().open("myanmar_offline_vocab.json")) {
+            json = readAllUtf8(input, 8192);
         } catch (Exception e) {
-            throw new IOException("Unable to read the bundled vocabulary: " + safeMessage(e), e);
+            throw new IOException("Unable to read the bundled vocabulary: " + KeyboardUtils.safeMessage(e), e);
         }
         org.json.JSONObject object;
         try {
@@ -853,10 +779,15 @@ final class MyanmarOfflineRuntime {
         }
     }
 
-    private String readText(File file) throws IOException {
-        try (FileInputStream input = new FileInputStream(file);
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[1024];
+    private static String readText(File file) throws IOException {
+        try (FileInputStream input = new FileInputStream(file)) {
+            return readAllUtf8(input, 1024);
+        }
+    }
+
+    private static String readAllUtf8(InputStream input, int bufferSize) throws IOException {
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[bufferSize];
             int count;
             while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
             return new String(output.toByteArray(), StandardCharsets.UTF_8);
@@ -881,7 +812,7 @@ final class MyanmarOfflineRuntime {
         try {
             deleteModelFilesLocked();
         } catch (ModelException e) {
-            Log.e(TAG, "stage=deferred_model_remove_error code=" + e.code + " message=" + safeMessage(e), e);
+            Log.e(TAG, "stage=deferred_model_remove_error code=" + e.code + " message=" + KeyboardUtils.safeMessage(e), e);
         }
         removePending = false;
         verifiedInMemory = false;
@@ -947,7 +878,7 @@ final class MyanmarOfflineRuntime {
         try {
             target.close();
         } catch (OrtException e) {
-            Log.e(TAG, "stage=session_close_error message=" + safeMessage(e), e);
+            Log.e(TAG, "stage=session_close_error message=" + KeyboardUtils.safeMessage(e), e);
         }
     }
 
@@ -963,14 +894,6 @@ final class MyanmarOfflineRuntime {
 
     private static void deleteQuietly(File file) {
         if (file != null && file.exists()) file.delete();
-    }
-
-    private static String safeMessage(Throwable error) {
-        String message = error == null ? null : error.getMessage();
-        if (message == null || message.trim().isEmpty()) {
-            return error == null ? "Unknown error" : error.getClass().getSimpleName();
-        }
-        return message.replace('\n', ' ').replace('\r', ' ').trim();
     }
 }
 

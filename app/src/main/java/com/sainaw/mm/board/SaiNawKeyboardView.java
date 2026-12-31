@@ -19,10 +19,6 @@ import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import java.util.List;
 
-/**
- * Custom keyboard renderer with Material Light/Dark key styling, dynamic glyph auto-fitting
- * for wide Myanmar/Shan characters, automatic icon tinting, and undecorated Shan voice row support.
- */
 public class SaiNawKeyboardView extends KeyboardView {
     private final Rect keyPadding = new Rect();
     private final RectF keyRect = new RectF();
@@ -32,7 +28,6 @@ public class SaiNawKeyboardView extends KeyboardView {
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private boolean plainShanVoice;
-    private final boolean isDarkTheme;
 
     private final float baseKeyTextSizePx;
     private final float baseLabelTextSizePx;
@@ -47,7 +42,6 @@ public class SaiNawKeyboardView extends KeyboardView {
     private final float textPadY;
     private final float iconPad;
 
-    // Theme palette
     private final int charBgColor;
     private final int charPressedBgColor;
     private final int charShadowColor;
@@ -66,7 +60,6 @@ public class SaiNawKeyboardView extends KeyboardView {
 
     private final int spaceTextColor;
 
-    // Pre-allocated icon tint filters (zero allocations in onDraw)
     private final ColorFilter normalIconFilter;
     private final ColorFilter enterIconFilter;
 
@@ -78,8 +71,8 @@ public class SaiNawKeyboardView extends KeyboardView {
         super(context, attrs, defStyleAttr);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        insetX = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.5f, dm);
-        insetY = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 2.5f, dm);
+        insetX = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SaiNawLayoutManager.DEFAULT_KEY_INSET_LEFT_DP, dm);
+        insetY = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SaiNawLayoutManager.DEFAULT_KEY_INSET_TOP_DP, dm);
         cornerRadius = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 6.0f, dm);
         shadowOffset = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.5f, dm);
         textPadX = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 4.0f, dm);
@@ -92,9 +85,6 @@ public class SaiNawKeyboardView extends KeyboardView {
         minTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10.5f, dm);
 
         int attrTextColor = Color.parseColor("#202124");
-        float parsedKeySize = defaultKeySp;
-        float parsedLabelSize = defaultLabelSp;
-
         TypedArray a = context.obtainStyledAttributes(attrs, new int[]{
                 android.R.attr.keyBackground,
                 android.R.attr.keyTextColor,
@@ -104,18 +94,13 @@ public class SaiNawKeyboardView extends KeyboardView {
         Drawable background = a.getDrawable(0);
         if (background != null) background.getPadding(keyPadding);
         attrTextColor = a.getColor(1, attrTextColor);
-        parsedKeySize = a.getDimension(2, defaultKeySp);
-        parsedLabelSize = a.getDimension(3, defaultLabelSp);
+        baseKeyTextSizePx = a.getDimension(2, defaultKeySp);
+        baseLabelTextSizePx = a.getDimension(3, defaultLabelSp);
         a.recycle();
 
-        baseKeyTextSizePx = parsedKeySize;
-        baseLabelTextSizePx = parsedLabelSize;
-
-        // Automatically detect Dark vs Light theme from keyTextColor luminance
-        int r = Color.red(attrTextColor);
-        int g = Color.green(attrTextColor);
-        int b = Color.blue(attrTextColor);
-        isDarkTheme = (0.299f * r + 0.587f * g + 0.114f * b) > 128f;
+        boolean isDarkTheme = (0.299f * Color.red(attrTextColor)
+                + 0.587f * Color.green(attrTextColor)
+                + 0.114f * Color.blue(attrTextColor)) > 128f;
 
         if (isDarkTheme) {
             charBgColor = Color.parseColor("#323336");
@@ -185,11 +170,8 @@ public class SaiNawKeyboardView extends KeyboardView {
             if (key == null) continue;
 
             int code = (key.codes != null && key.codes.length > 0) ? key.codes[0] : 0;
-
-            // Leave empty spacer regions completely undecorated on the keyboard surface
             if (code == -100) continue;
 
-            // Keep Shan's top voice icon row undecorated to match ShanVoiceInput overlay
             if (plainShanVoice && code == -10) {
                 if (key.icon != null) {
                     Rect iconBounds = voiceIconBounds(key);
@@ -222,12 +204,10 @@ public class SaiNawKeyboardView extends KeyboardView {
                 shadowColor = charShadowColor;
             }
 
-            // Subtle bottom depth shadow when unpressed
             if (!key.pressed) {
                 shadowRect.set(left, top + shadowOffset, right, bottom);
                 bgPaint.setColor(shadowColor);
                 canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, bgPaint);
-
                 keyRect.set(left, top, right, bottom - shadowOffset);
             } else {
                 keyRect.set(left, top + (shadowOffset * 0.5f), right, bottom);
@@ -236,7 +216,6 @@ public class SaiNawKeyboardView extends KeyboardView {
             bgPaint.setColor(fillColor);
             canvas.drawRoundRect(keyRect, cornerRadius, cornerRadius, bgPaint);
 
-            // Draw icon or auto-fitted label
             if (key.icon != null && (key.label == null || key.label.length() == 0)) {
                 int intrinsicW = key.icon.getIntrinsicWidth();
                 int intrinsicH = key.icon.getIntrinsicHeight();
@@ -253,8 +232,7 @@ public class SaiNawKeyboardView extends KeyboardView {
                     drawTintedIcon(canvas, key.icon, iconLeft, iconTop, drawW, drawH, filter);
                 }
             } else if (key.label != null && key.label.length() > 0) {
-                String label = key.label.toString();
-                drawFittedLabel(canvas, label, keyRect, isEnter, isSpace, isModifier);
+                drawFittedLabel(canvas, key.label.toString(), keyRect, isEnter, isSpace, isModifier);
             }
         }
     }
@@ -263,13 +241,9 @@ public class SaiNawKeyboardView extends KeyboardView {
         int save = canvas.save();
         canvas.translate(left, top);
         icon.setBounds(0, 0, width, height);
-        if (filter != null) {
-            icon.setColorFilter(filter);
-        }
+        if (filter != null) icon.setColorFilter(filter);
         icon.draw(canvas);
-        if (filter != null) {
-            icon.clearColorFilter();
-        }
+        if (filter != null) icon.clearColorFilter();
         canvas.restoreToCount(save);
     }
 
@@ -289,14 +263,7 @@ public class SaiNawKeyboardView extends KeyboardView {
             textPaint.setTypeface(Typeface.DEFAULT);
         }
 
-        float targetSize;
-        if (isSpace) {
-            targetSize = spaceLabelTextSizePx;
-        } else if (isEnter || isModifier) {
-            targetSize = baseLabelTextSizePx;
-        } else {
-            targetSize = baseKeyTextSizePx;
-        }
+        float targetSize = isSpace ? spaceLabelTextSizePx : ((isEnter || isModifier) ? baseLabelTextSizePx : baseKeyTextSizePx);
         textPaint.setTextSize(targetSize);
 
         float maxW = Math.max(1f, bounds.width() - textPadX * 2f);
@@ -307,19 +274,13 @@ public class SaiNawKeyboardView extends KeyboardView {
         float visualW = Math.max(advanceW, textBounds.width());
         float visualH = textBounds.height();
 
-        float scaleW = (visualW > maxW) ? (maxW / visualW) : 1f;
-        float scaleH = (visualH > maxH) ? (maxH / visualH) : 1f;
-        float scale = Math.min(scaleW, scaleH);
-
+        float scale = Math.min(visualW > maxW ? maxW / visualW : 1f, visualH > maxH ? maxH / visualH : 1f);
         if (scale < 1f) {
             textPaint.setTextSize(Math.max(minTextSizePx, targetSize * scale));
             textPaint.getTextBounds(label, 0, label.length(), textBounds);
         }
 
-        // Horizontally center actual inked glyph bounds (prevents wide Myanmar vowels like ဪ from clipping)
         float drawX = bounds.centerX() - (textBounds.left + textBounds.right) * 0.5f;
-
-        // Vertically center using FontMetrics for a steady baseline across keys
         Paint.FontMetrics fm = textPaint.getFontMetrics();
         float drawY = bounds.centerY() - (fm.ascent + fm.descent) * 0.5f;
 

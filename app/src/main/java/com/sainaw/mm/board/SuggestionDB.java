@@ -44,13 +44,10 @@ public class SuggestionDB extends SQLiteOpenHelper {
     }
 
     private static volatile SuggestionDB instance;
-    private final SaiNawTextProcessor textProcessor;
     private final Context appContext;
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
 
-    // Immutable per-initial-char sorted buckets for zero-allocation binary search
     private volatile Map<Character, List<WordEntry>> buckets = Collections.emptyMap();
-    // User-typed / boosted frequencies (also stores newly learned words without copying main list)
     private final ConcurrentHashMap<String, Integer> userBoostMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> userLowerMap = new ConcurrentHashMap<>();
     private volatile boolean ramLoaded = false;
@@ -69,16 +66,14 @@ public class SuggestionDB extends SQLiteOpenHelper {
     private SuggestionDB(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
         this.appContext = context.getApplicationContext();
-        this.textProcessor = new SaiNawTextProcessor();
         preloadIntoRamAsync();
     }
 
     @Override
     public void onCreate(SQLiteDatabase db) {
-        String CREATE_TABLE = "CREATE TABLE IF NOT EXISTS " + TABLE_WORDS + "("
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_WORDS + "("
                 + COLUMN_WORD + " TEXT PRIMARY KEY,"
-                + COLUMN_FREQ + " INTEGER DEFAULT 1)";
-        db.execSQL(CREATE_TABLE);
+                + COLUMN_FREQ + " INTEGER DEFAULT 1)");
     }
 
     @Override
@@ -90,17 +85,13 @@ public class SuggestionDB extends SQLiteOpenHelper {
         ioExecutor.execute(() -> {
             try {
                 Map<String, WordEntry> dedup = new HashMap<>(65536);
-
-                // 1. Load Myanmar dictionary
                 loadAssetWordList(dedup, "myanmar_suggestiondb_all_words.txt", false);
-
-                // 2. Load English 50k (if present)
                 loadAssetWordList(dedup, "en_50k.txt", true);
 
-                // 3. Load user-saved words from SQLite
                 try {
                     SQLiteDatabase db = getReadableDatabase();
-                    try (Cursor cursor = db.query(TABLE_WORDS, new String[]{COLUMN_WORD, COLUMN_FREQ}, null, null, null, null, null)) {
+                    try (Cursor cursor = db.query(TABLE_WORDS,
+                            new String[]{COLUMN_WORD, COLUMN_FREQ}, null, null, null, null, null)) {
                         while (cursor.moveToNext()) {
                             String w = cursor.getString(0);
                             int freq = cursor.getInt(1);
@@ -115,7 +106,6 @@ public class SuggestionDB extends SQLiteOpenHelper {
                     }
                 } catch (Exception ignored) { }
 
-                // Group by first character of lowercase key and sort each bucket once
                 Map<Character, List<WordEntry>> built = new HashMap<>(128);
                 for (WordEntry entry : dedup.values()) {
                     char first = entry.lower.charAt(0);
@@ -145,6 +135,25 @@ public class SuggestionDB extends SQLiteOpenHelper {
         return lower.equals(s) ? s : lower;
     }
 
+    private static int findLowerBound(List<WordEntry> bucket, String lowerPrefix) {
+        int lo = 0;
+        int hi = bucket.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (bucket.get(mid).lower.compareTo(lowerPrefix) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    private boolean isInStaticBuckets(String lower) {
+        if (!ramLoaded || lower.isEmpty()) return false;
+        List<WordEntry> bucket = buckets.get(lower.charAt(0));
+        if (bucket == null || bucket.isEmpty()) return false;
+        int idx = findLowerBound(bucket, lower);
+        return idx < bucket.size() && bucket.get(idx).lower.equals(lower);
+    }
+
     private void loadAssetWordList(Map<String, WordEntry> target, String assetFileName, boolean isFrequencyList) {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(appContext.getAssets().open(assetFileName), StandardCharsets.UTF_8), 16384)) {
@@ -156,7 +165,6 @@ public class SuggestionDB extends SQLiteOpenHelper {
 
                 String wordPart;
                 int baseFreq = 2;
-
                 if (isFrequencyList) {
                     int spaceIdx = line.lastIndexOf(' ');
                     if (spaceIdx <= 0) continue;
@@ -171,11 +179,11 @@ public class SuggestionDB extends SQLiteOpenHelper {
                         baseFreq = 2;
                     }
                 } else {
-                    wordPart = line.replace("\u200B", "").trim();
+                    wordPart = KeyboardUtils.stripZwsp(line).trim();
                     baseFreq = Math.max(2, 120 - (lineIndex / 500));
                 }
 
-                String normalized = textProcessor.normalizeText(wordPart);
+                String normalized = SaiNawTextProcessor.normalizeText(wordPart);
                 if (normalized == null) continue;
                 String clean = normalized.trim();
                 if (clean.isEmpty()) continue;
@@ -187,26 +195,25 @@ public class SuggestionDB extends SQLiteOpenHelper {
                 }
                 lineIndex++;
             }
-        } catch (Exception ignored) {
-            // Asset file optional if not bundled
-        }
+        } catch (Exception ignored) { }
     }
 
     public void saveWord(String word) {
         if (word == null || word.trim().isEmpty()) return;
 
-        String cleaned = word.replace("\u200B", "").trim();
-        final String normalizedWord = textProcessor.normalizeText(cleaned);
+        String cleaned = KeyboardUtils.stripZwsp(word).trim();
+        final String normalizedWord = SaiNawTextProcessor.normalizeText(cleaned);
         if (normalizedWord == null || normalizedWord.trim().isEmpty()) return;
 
         final String finalWord = normalizedWord.trim();
         final String lower = fastLower(finalWord);
 
-        // O(1) RAM update - no list copying or sorting
         Integer prev = userBoostMap.get(finalWord);
         final int updatedScore = (prev == null ? 20 : prev + 10);
         userBoostMap.put(finalWord, updatedScore);
-        userLowerMap.put(finalWord, lower);
+        if (!isInStaticBuckets(lower)) {
+            userLowerMap.put(finalWord, lower);
+        }
 
         ioExecutor.execute(() -> {
             try {
@@ -215,8 +222,7 @@ public class SuggestionDB extends SQLiteOpenHelper {
                 try (SQLiteStatement stmt = db.compileStatement(updateSql)) {
                     stmt.bindLong(1, updatedScore);
                     stmt.bindString(2, finalWord);
-                    int rows = stmt.executeUpdateDelete();
-                    if (rows == 0) {
+                    if (stmt.executeUpdateDelete() == 0) {
                         ContentValues values = new ContentValues();
                         values.put(COLUMN_WORD, finalWord);
                         values.put(COLUMN_FREQ, updatedScore);
@@ -231,8 +237,8 @@ public class SuggestionDB extends SQLiteOpenHelper {
         List<String> results = new ArrayList<>(3);
         if (prefix == null || prefix.trim().isEmpty() || !ramLoaded) return results;
 
-        String cleaned = prefix.replace("\u200B", "").trim();
-        String normalizedPrefix = textProcessor.normalizeText(cleaned);
+        String cleaned = KeyboardUtils.stripZwsp(prefix).trim();
+        String normalizedPrefix = SaiNawTextProcessor.normalizeText(cleaned);
         if (normalizedPrefix == null) return results;
         String trimmed = normalizedPrefix.trim();
         if (trimmed.isEmpty()) return results;
@@ -243,38 +249,23 @@ public class SuggestionDB extends SQLiteOpenHelper {
         String[] topWords = new String[3];
         int[] topScores = new int[]{-1, -1, -1};
 
-        // 1. Binary search inside matching first-character bucket (zero String allocation)
         List<WordEntry> bucket = buckets.get(firstChar);
         if (bucket != null && !bucket.isEmpty()) {
-            int lo = 0;
-            int hi = bucket.size();
-            while (lo < hi) {
-                int mid = (lo + hi) >>> 1;
-                if (bucket.get(mid).lower.compareTo(lowerPrefix) < 0) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-
+            int lo = findLowerBound(bucket, lowerPrefix);
             for (int i = lo; i < bucket.size(); i++) {
                 WordEntry entry = bucket.get(i);
-                if (!entry.lower.startsWith(lowerPrefix)) {
-                    break;
-                }
+                if (!entry.lower.startsWith(lowerPrefix)) break;
                 Integer boost = userBoostMap.get(entry.word);
                 int score = (boost != null) ? (entry.baseFreq + boost) : entry.baseFreq;
                 insertTop3(entry.word, score, topWords, topScores);
             }
         }
 
-        // 2. Check newly learned user words
         for (Map.Entry<String, String> e : userLowerMap.entrySet()) {
             if (e.getValue().startsWith(lowerPrefix)) {
                 String w = e.getKey();
                 Integer boost = userBoostMap.get(w);
-                int score = (boost != null) ? boost : 20;
-                insertTop3(w, score, topWords, topScores);
+                insertTop3(w, boost != null ? boost : 20, topWords, topScores);
             }
         }
 
@@ -285,12 +276,10 @@ public class SuggestionDB extends SQLiteOpenHelper {
     }
 
     private static void insertTop3(String word, int score, String[] topWords, int[] topScores) {
-        // Avoid duplicates if word exists in both static bucket and userLowerMap
         for (int i = 0; i < 3; i++) {
             if (word.equals(topWords[i])) {
                 if (score > topScores[i]) {
                     topScores[i] = score;
-                    // Re-bubble upward if score increased
                     for (int j = i; j > 0 && isBetter(topWords[j], topScores[j], topWords[j - 1], topScores[j - 1]); j--) {
                         String tmpW = topWords[j - 1];
                         int tmpS = topScores[j - 1];
