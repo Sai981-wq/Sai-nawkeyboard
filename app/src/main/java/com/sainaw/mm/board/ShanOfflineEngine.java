@@ -10,6 +10,7 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
@@ -30,8 +31,10 @@ import java.util.zip.GZIPInputStream;
 
 public final class ShanOfflineEngine {
     private static final String TAG = "ShanOfflineEngine";
-    private static final String ASR_ASSET = "tinyasr/shn.tzf.gz";
-    private static final String VAD_ASSET = "tinyasr/silero_vad.onnx.gz";
+    private static final String ASR_ASSET = "tinyasr/shn.tzf";
+    private static final String ASR_ASSET_GZ = "tinyasr/shn.tzf.gz";
+    private static final String VAD_ASSET = "tinyasr/silero_vad.onnx";
+    private static final String VAD_ASSET_GZ = "tinyasr/silero_vad.onnx.gz";
     private static final String ASR_FILE = "shn.tzf";
     private static final String VAD_FILE = "silero_vad.onnx";
     private static final String MARKER_FILE = "models_version.txt";
@@ -241,7 +244,7 @@ public final class ShanOfflineEngine {
         try {
             ensureModelsExtracted(dir, asrFile, vadFile);
         } catch (IOException e) {
-            return "Model unpack failed: " + e.getMessage();
+            return "Model unpack failed: " + e.getClass().getSimpleName() + ": " + e.getMessage();
         }
         String[] errOut = new String[1];
         long h = nativeLoad(asrFile.getAbsolutePath(), vadFile.getAbsolutePath(), errOut);
@@ -280,7 +283,7 @@ public final class ShanOfflineEngine {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IOException("Cannot create directory: " + dir.getAbsolutePath());
         }
-        String expectedMarker = "v1:" + getAppVersionCode();
+        String expectedMarker = "v2:" + getAppVersionCode();
         File marker = new File(dir, MARKER_FILE);
         if (marker.exists() && asrFile.length() > 1_000_000L && vadFile.length() > 100_000L) {
             String current = readSmallFile(marker);
@@ -289,8 +292,8 @@ public final class ShanOfflineEngine {
             }
         }
         AssetManager am = appContext.getAssets();
-        gunzipAsset(am, ASR_ASSET, asrFile);
-        gunzipAsset(am, VAD_ASSET, vadFile);
+        copyOrGunzipAsset(am, ASR_ASSET, ASR_ASSET_GZ, asrFile);
+        copyOrGunzipAsset(am, VAD_ASSET, VAD_ASSET_GZ, vadFile);
         writeSmallFile(marker, expectedMarker);
     }
 
@@ -307,17 +310,39 @@ public final class ShanOfflineEngine {
         }
     }
 
-    private static void gunzipAsset(AssetManager am, String assetPath, File outFile) throws IOException {
-        File tmp = new File(outFile.getParentFile(), outFile.getName() + ".tmp");
-        try (InputStream raw = am.open(assetPath);
-             GZIPInputStream gz = new GZIPInputStream(raw, 32768);
-             OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 32768)) {
-            byte[] buf = new byte[32768];
-            int n;
-            while ((n = gz.read(buf)) != -1) {
-                out.write(buf, 0, n);
+    private static InputStream openAssetStream(AssetManager am, String plainAsset, String gzAsset)
+            throws IOException {
+        try {
+            return am.open(plainAsset);
+        } catch (IOException plainErr) {
+            try {
+                return am.open(gzAsset);
+            } catch (IOException gzErr) {
+                throw new IOException(plainAsset + " (" + plainErr.getClass().getSimpleName()
+                        + ") / " + gzAsset + " (" + gzErr.getClass().getSimpleName() + ")", gzErr);
             }
-            out.flush();
+        }
+    }
+
+    private static void copyOrGunzipAsset(AssetManager am, String plainAsset, String gzAsset, File outFile)
+            throws IOException {
+        File tmp = new File(outFile.getParentFile(), outFile.getName() + ".tmp");
+        try (InputStream opened = openAssetStream(am, plainAsset, gzAsset);
+             BufferedInputStream bis = new BufferedInputStream(opened, 32768)) {
+            bis.mark(4);
+            int b0 = bis.read();
+            int b1 = bis.read();
+            bis.reset();
+            boolean isGzip = (b0 == 0x1F && b1 == 0x8B);
+            try (InputStream src = isGzip ? new GZIPInputStream(bis, 32768) : bis;
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 32768)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = src.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
         } catch (IOException e) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
