@@ -1,15 +1,24 @@
 package com.sainaw.mm.board;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.media.MediaRecorder;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.util.Log;
+import android.view.inputmethod.InputConnection;
+import android.widget.Toast;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -28,6 +37,8 @@ import okhttp3.ResponseBody;
 
 final class ShanVoiceInput {
     private static final String TAG = "ShanVoiceInput";
+    // Set to false for final release once offline STT is confirmed working.
+    private static final boolean DEBUG_ON_PHONE = true;
     private static final boolean OFFLINE_FIRST = true;
     // 0 = tinyasr default (beam width 4); 1 = greedy (fastest)
     private static final int OFFLINE_BEAM = 0;
@@ -103,6 +114,7 @@ final class ShanVoiceInput {
     private volatile ShanMicrophone recorder;
     private volatile Call activeCall;
     private volatile String activeLanguageCode = "shn";
+    private volatile String debugStage = "idle";
     private State state = State.IDLE;
     private boolean visible;
     private boolean destroyed;
@@ -127,6 +139,66 @@ final class ShanVoiceInput {
         }
     }
 
+    private void reportDebugError(final String stage, final String detail,
+                                  final boolean commitToField, final int token) {
+        if (!DEBUG_ON_PHONE || destroyed) return;
+        Runnable r = () -> {
+            if (destroyed || (token >= 0 && generation != token)) return;
+            reportDebugErrorOnMain(stage, detail, commitToField);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else main.post(r);
+    }
+
+    private void reportDebugErrorOnMain(String stage, String detail, boolean commitToField) {
+        if (!DEBUG_ON_PHONE || destroyed) return;
+        String safeDetail = (detail == null || detail.trim().isEmpty()) ? "(empty)" : detail.trim();
+        String ts = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
+        final String full = "[SN-STT " + ts + " " + stage + "] " + safeDetail;
+        String toastText = full.length() > 160 ? full.substring(0, 157) + "..." : full;
+
+        Log.e(TAG, full);
+        appendDebugFileAsync(full);
+
+        try {
+            ClipboardManager cm = (ClipboardManager) service.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("SN STT Debug", full));
+            }
+        } catch (Throwable ignored) { }
+
+        try {
+            Toast.makeText(service.getApplicationContext(), toastText, Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) { }
+
+        if (commitToField) {
+            try {
+                InputConnection ic = service.getCurrentInputConnection();
+                if (ic != null) {
+                    ic.commitText(full + "\n", 1);
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private void appendDebugFileAsync(final String line) {
+        final Context ctx = service.getApplicationContext();
+        Thread t = new Thread(() -> {
+            try {
+                File dir = ctx.getExternalFilesDir(null);
+                if (dir == null) return;
+                File f = new File(dir, "shan_stt_debug.txt");
+                boolean append = f.exists() && f.length() < 32_768L;
+                try (FileOutputStream fos = new FileOutputStream(f, append)) {
+                    fos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+            } catch (Throwable ignored) { }
+        }, "ShanSttDebugLog");
+        t.setDaemon(true);
+        t.start();
+    }
+
     void setAvailable(boolean available) {
         if (visible && !available) cancel();
         visible = available;
@@ -148,7 +220,10 @@ final class ShanVoiceInput {
         if (state == State.STARTING) { cancel(); return; }
         if (state != State.IDLE) cancel();
 
-        if (!KeyboardUtils.ensureRecordAudioPermission(service)) return;
+        if (!KeyboardUtils.ensureRecordAudioPermission(service)) {
+            reportDebugErrorOnMain("toggle-no-perm", "RECORD_AUDIO permission missing", false);
+            return;
+        }
 
         if (recorder != null || openingMicrophone) {
             ShanMicrophone stale = recorder;
@@ -158,6 +233,7 @@ final class ShanVoiceInput {
         final int token = ++generation;
         int settleMillis = service.prepareShanVoiceCapture();
         state = State.STARTING;
+        debugStage = "starting";
 
         main.postDelayed(() -> {
             if (!destroyed && visible && generation == token && state == State.STARTING) {
@@ -172,13 +248,23 @@ final class ShanVoiceInput {
 
     private void fail() {
         state = State.IDLE;
+        debugStage = "idle";
         if (recorder == null && !openingMicrophone) bells.error();
     }
 
     private void startRecording(int token) {
-        if (!KeyboardUtils.isUserUnlocked(service)
-                || service.getCurrentInputConnection() == null
-                || !KeyboardUtils.ensureRecordAudioPermission(service)) {
+        if (!KeyboardUtils.isUserUnlocked(service)) {
+            reportDebugErrorOnMain("start-locked", "Device is locked / Direct Boot", false);
+            fail();
+            return;
+        }
+        if (service.getCurrentInputConnection() == null) {
+            reportDebugErrorOnMain("start-no-ic", "No active InputConnection", false);
+            fail();
+            return;
+        }
+        if (!KeyboardUtils.ensureRecordAudioPermission(service)) {
+            reportDebugErrorOnMain("start-no-perm", "RECORD_AUDIO permission missing", false);
             fail();
             return;
         }
@@ -186,6 +272,7 @@ final class ShanVoiceInput {
         recording = true;
         openingMicrophone = true;
         state = State.RECORDING;
+        debugStage = "recording-open";
         audioWorker.execute(() -> openAndCapture(token));
     }
 
@@ -193,6 +280,7 @@ final class ShanVoiceInput {
         ShanMicrophone local = null;
         ShanStreamingOpus encoder = null;
         boolean openFailed = false;
+        String openErrMsg = null;
         boolean openingComplete = false;
         boolean handedToCapture = false;
         try {
@@ -215,19 +303,25 @@ final class ShanVoiceInput {
             openingMicrophone = false;
             openingComplete = true;
             handedToCapture = true;
+            debugStage = "capturing";
             capture(local, token, encoder);
             encoder = null;
             local = null;
         } catch (Exception e) {
             openFailed = true;
+            openErrMsg = e.getClass().getSimpleName() + ": " + e.getMessage();
         } finally {
             if (encoder != null) encoder.close();
             if (local != null) closeRecorder(local);
             if (!openingComplete) openingMicrophone = false;
             final boolean error = openFailed;
+            final String errText = openErrMsg;
             final boolean noCapture = !handedToCapture;
             main.post(() -> {
                 if (!destroyed && generation == token && (error || (noCapture && state == State.STOPPING))) {
+                    if (error) {
+                        reportDebugErrorOnMain("mic-open-err", errText != null ? errText : "unknown", true);
+                    }
                     recording = false;
                     fail();
                 }
@@ -246,6 +340,7 @@ final class ShanVoiceInput {
     private void capture(ShanMicrophone capture, int token, ShanStreamingOpus encoder) {
         ByteArrayOutputStream pcm = new ByteArrayOutputStream();
         boolean failed = false;
+        String failReason = null;
 
         long startTime = System.currentTimeMillis();
         long lastVoiceTime = startTime;
@@ -257,13 +352,17 @@ final class ShanVoiceInput {
         float prevInput = 0f;
         float prevOutput = 0f;
         double noiseFloorRms = 180.0;
+        double maxRms = 0.0;
+        double lastThreshold = 240.0;
         int calibrationChunks = 0;
+        int chunksRead = 0;
 
         try {
             byte[] chunk = new byte[640];
             while (recording && generation == token && pcm.size() < MAX_PCM_BYTES) {
                 int n = capture.read(chunk, 0, Math.min(chunk.length, MAX_PCM_BYTES - pcm.size()));
                 if (n > 0 && generation == token) {
+                    chunksRead++;
                     int sampleCount = n / 2;
                     double sumSquares = 0.0;
 
@@ -282,6 +381,7 @@ final class ShanVoiceInput {
                     }
 
                     double rms = sampleCount > 0 ? Math.sqrt(sumSquares / sampleCount) : 0.0;
+                    if (rms > maxRms) maxRms = rms;
                     if (calibrationChunks < 6) {
                         noiseFloorRms = (noiseFloorRms * calibrationChunks + Math.min(rms, 600.0))
                                 / (calibrationChunks + 1);
@@ -289,6 +389,7 @@ final class ShanVoiceInput {
                     }
 
                     double dynamicThreshold = Math.max(240.0, noiseFloorRms * 2.2);
+                    lastThreshold = dynamicThreshold;
                     long now = System.currentTimeMillis();
                     if (rms > dynamicThreshold) {
                         speechDetected = true;
@@ -316,6 +417,7 @@ final class ShanVoiceInput {
                     }
                 } else if (recording && generation == token) {
                     failed = true;
+                    failReason = "micRead=" + n + " chunks=" + chunksRead + " bytes=" + pcm.size();
                     break;
                 } else {
                     break;
@@ -323,10 +425,19 @@ final class ShanVoiceInput {
             }
         } catch (Exception e) {
             failed = generation == token && recording;
+            failReason = "micException=" + e.getClass().getSimpleName() + ": " + e.getMessage();
         } finally {
             recording = false;
             closeRecorder(capture);
         }
+
+        final long captureMs = System.currentTimeMillis() - startTime;
+        final int totalBytes = pcm.size();
+        final boolean hadSpeech = speechDetected;
+        final int peakRmsInt = (int) Math.round(maxRms);
+        final int thrInt = (int) Math.round(lastThreshold);
+        final int floorInt = (int) Math.round(noiseFloorRms);
+        final int totalChunks = chunksRead;
 
         ShanVoiceAudio payload = null;
         byte[] offlinePcm = null;
@@ -343,6 +454,7 @@ final class ShanVoiceInput {
             }
         } catch (IllegalArgumentException e) {
             failed = true;
+            failReason = "payloadArgErr=" + e.getMessage();
         } finally {
             if (encoder != null) encoder.close();
         }
@@ -351,9 +463,28 @@ final class ShanVoiceInput {
             upload(offlinePcm, payload, token, langCode);
         } else {
             final boolean error = failed;
+            final String reason = failReason;
             main.post(() -> {
                 if (destroyed || generation != token) return;
-                if (error || state == State.STOPPING || state == State.RECORDING) fail();
+                if (error || state == State.STOPPING || state == State.RECORDING) {
+                    String stage;
+                    String detail;
+                    if (error) {
+                        stage = "capture-err";
+                        detail = (reason != null ? reason : "unknown") + " elapsed=" + captureMs + "ms";
+                    } else if (!hadSpeech) {
+                        stage = "no-speech";
+                        detail = "chunks=" + totalChunks + " bytes=" + totalBytes
+                                + " maxRms=" + peakRmsInt + " thr=" + thrInt
+                                + " floor=" + floorInt + " elapsed=" + captureMs + "ms";
+                    } else {
+                        stage = "payload-null";
+                        detail = "unlocked=" + KeyboardUtils.isUserUnlocked(service)
+                                + " bytes=" + totalBytes + " elapsed=" + captureMs + "ms";
+                    }
+                    reportDebugErrorOnMain(stage, detail, true);
+                    fail();
+                }
             });
         }
     }
@@ -405,8 +536,12 @@ final class ShanVoiceInput {
         Runnable updateState = () -> {
             if (destroyed || generation != token) return;
             state = State.UPLOADING;
+            debugStage = "queued";
             deadline = () -> {
                 if (!destroyed && generation == token && state == State.UPLOADING) {
+                    reportDebugErrorOnMain("timeout-80s",
+                            "stage=" + debugStage + " lang=" + activeLanguageCode
+                                    + " native=" + ShanOfflineEngine.isNativeAvailable(), true);
                     cancel();
                     fail();
                 }
@@ -418,16 +553,22 @@ final class ShanVoiceInput {
 
         try {
             worker.execute(() -> executeUpload(offlinePcm, encoded, token, langCode));
-        } catch (RejectedExecutionException shuttingDown) { }
+        } catch (RejectedExecutionException shuttingDown) {
+            reportDebugError("worker-rejected", shuttingDown.getMessage(), true, token);
+        }
     }
 
     private void executeUpload(byte[] offlinePcm, ShanVoiceAudio encoded, int token, String langCode) {
         if (generation != token || destroyed || !KeyboardUtils.isUserUnlocked(service)) return;
 
+        String offlineNote = "offline=skipped(lang=" + langCode + ")";
+
         if (OFFLINE_FIRST && offlinePcm != null && offlinePcm.length >= 2 && isOfflineShanLanguage(langCode)) {
             if (!ShanOfflineEngine.isNativeAvailable()) {
-                Log.w(TAG, "Offline native unavailable (" + ShanOfflineEngine.getNativeLoadError() + "); falling back online");
+                offlineNote = "nativeUnavailable=" + ShanOfflineEngine.getNativeLoadError();
+                Log.w(TAG, offlineNote + "; falling back online");
             } else {
+                debugStage = "offline-transcribe(bytes=" + offlinePcm.length + ")";
                 ShanOfflineEngine.Result result = offlineEngine.transcribePcm16Le(
                         offlinePcm, offlinePcm.length, OFFLINE_BEAM);
                 if (generation != token || destroyed) return;
@@ -438,23 +579,27 @@ final class ShanVoiceInput {
                         Log.i(TAG, "Offline OK (" + result.elapsedMs + " ms, seg=" + result.segments
                                 + ", beam=" + OFFLINE_BEAM + ") rawThai=\"" + result.rawThai
                                 + "\" -> shan=\"" + shanText + "\"");
-                        postTranscriptSuccess(token, shanText + " ");
+                        postTranscriptSuccess(token, shanText + " ",
+                                "offlineOK ms=" + result.elapsedMs + " seg=" + result.segments);
                     } else {
-                        Log.i(TAG, "Offline empty (" + result.elapsedMs + " ms, seg=" + result.segments
-                                + ", beam=" + OFFLINE_BEAM + ") rawThai=\"" + result.rawThai + "\"");
+                        String emptyDetail = "lang=" + langCode + " ms=" + result.elapsedMs
+                                + " beam=" + OFFLINE_BEAM + " seg=" + result.segments
+                                + " bytes=" + offlinePcm.length + " rawThai=\"" + result.rawThai + "\"";
+                        Log.i(TAG, "Offline empty: " + emptyDetail);
+                        reportDebugError("offline-empty", emptyDetail, true, token);
                         postUploadFailure(token);
                     }
                     return;
                 }
-                Log.w(TAG, "Offline failed (" + result.elapsedMs + " ms): "
-                        + result.error + "; falling back online");
+                offlineNote = "offlineErr(" + result.elapsedMs + "ms)=" + result.error;
+                Log.w(TAG, offlineNote + "; falling back online");
             }
         }
 
-        executeHttpUpload(encoded, token, langCode);
+        executeHttpUpload(encoded, token, langCode, offlineNote);
     }
 
-    private void executeHttpUpload(ShanVoiceAudio encoded, int token, String langCode) {
+    private void executeHttpUpload(ShanVoiceAudio encoded, int token, String langCode, String offlineNote) {
         RequestBody fileBody = RequestBody.create(encoded.bytes, MediaType.parse(encoded.mime));
         RequestBody multipartBody = new MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
@@ -463,10 +608,12 @@ final class ShanVoiceInput {
                 .build();
 
         OkHttpClient client = getHttpClient();
+        StringBuilder onlineErrs = new StringBuilder();
 
         for (int i = 0; i < ENDPOINTS.length; i++) {
             if (generation != token || destroyed || !KeyboardUtils.isUserUnlocked(service)) return;
 
+            debugStage = "online-http[" + i + "]";
             AtomicBoolean headersStarted = new AtomicBoolean(false);
             Request request = new Request.Builder()
                     .url(ENDPOINTS[i])
@@ -480,7 +627,7 @@ final class ShanVoiceInput {
             try (Response response = call.execute()) {
                 if (generation != token || destroyed) return;
                 if (!response.isSuccessful()) {
-                    throw new IOException("HTTP Error: " + response.code());
+                    throw new IOException("HTTP " + response.code());
                 }
 
                 ResponseBody body = response.body();
@@ -493,24 +640,36 @@ final class ShanVoiceInput {
 
                 Object value = new JSONObject(jsonText).opt("text");
                 if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
-                    throw new IOException("Empty text");
+                    throw new IOException("Empty text in JSON: "
+                            + (jsonText.length() > 100 ? jsonText.substring(0, 100) : jsonText));
                 }
 
                 String rawText = ((String) value).trim();
                 Log.i(TAG, "Online fallback OK (" + ENDPOINTS[i] + ") text=\"" + rawText + "\"");
-                postTranscriptSuccess(token, rawText + " ");
+                postTranscriptSuccess(token, rawText + " ",
+                        "onlineOK endpoint=" + ENDPOINTS[i] + " | " + offlineNote);
                 return;
             } catch (IOException e) {
                 if (generation != token || destroyed) return;
-                Log.w(TAG, "Online failed (" + ENDPOINTS[i] + "): " + e.getMessage());
+                String msg = e.getClass().getSimpleName() + ": " + e.getMessage();
+                if (onlineErrs.length() > 0) onlineErrs.append("; ");
+                onlineErrs.append(ENDPOINTS[i]).append("->").append(msg);
+                Log.w(TAG, "Online failed (" + ENDPOINTS[i] + "): " + msg);
                 if (!headersStarted.get() && i < ENDPOINTS.length - 1) {
                     continue;
                 }
+                reportDebugError("stt-fail",
+                        "lang=" + langCode + " | " + offlineNote + " | online=" + onlineErrs, true, token);
                 postUploadFailure(token);
                 return;
             } catch (Exception e) {
                 if (generation != token || destroyed) return;
-                Log.w(TAG, "Online parse error (" + ENDPOINTS[i] + "): " + e.getMessage());
+                String msg = e.getClass().getSimpleName() + ": " + e.getMessage();
+                if (onlineErrs.length() > 0) onlineErrs.append("; ");
+                onlineErrs.append(ENDPOINTS[i]).append("->").append(msg);
+                Log.w(TAG, "Online parse error (" + ENDPOINTS[i] + "): " + msg);
+                reportDebugError("stt-fail",
+                        "lang=" + langCode + " | " + offlineNote + " | online=" + onlineErrs, true, token);
                 postUploadFailure(token);
                 return;
             } finally {
@@ -533,7 +692,7 @@ final class ShanVoiceInput {
         return new String(body.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private void postTranscriptSuccess(int token, final String text) {
+    private void postTranscriptSuccess(int token, final String text, final String debugInfo) {
         main.post(() -> {
             if (destroyed || generation != token || state != State.UPLOADING) return;
             clearDeadline();
@@ -541,6 +700,8 @@ final class ShanVoiceInput {
                 cancel();
                 bells.success();
             } else {
+                reportDebugErrorOnMain("commit-false",
+                        debugInfo + " textLen=" + text.length(), true);
                 fail();
             }
         });
@@ -573,6 +734,7 @@ final class ShanVoiceInput {
             new Thread(call::cancel, "ShanVoiceCancel").start();
         }
         state = State.IDLE;
+        debugStage = "idle";
     }
 
     void destroy() {
