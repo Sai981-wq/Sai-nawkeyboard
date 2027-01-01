@@ -7,3 +7,7 @@ key.properties
 keystore_base64.txt
 credentials/
 *.keystore.properties
+app/src/main/cpp/prebuilt/
+app/src/main/cpp/include/tinyasr.h
+app/src/main/assets/tinyasr/
+*.bak

@@ -24,6 +24,56 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
+    - name: Set up Rust (Android ARM64)
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android
+
+    - name: Build tinyasr static library & fetch Shan models
+      shell: bash
+      run: |
+        set -euo pipefail
+        SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+        test -n "$SDK" || { echo "ANDROID_HOME/ANDROID_SDK_ROOT missing"; exit 1; }
+        SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+        if [ ! -x "$SDKMGR" ]; then SDKMGR="$(command -v sdkmanager)"; fi
+        NDK_VER="27.2.12479018"
+        CMAKE_VER="3.22.1"
+        set +o pipefail
+        yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+        set -o pipefail
+        if [ ! -d "$SDK/ndk/$NDK_VER" ]; then "$SDKMGR" --sdk_root="$SDK" "ndk;$NDK_VER" >/dev/null; fi
+        if [ ! -d "$SDK/cmake/$CMAKE_VER" ]; then "$SDKMGR" --sdk_root="$SDK" "cmake;$CMAKE_VER" >/dev/null; fi
+        NDK_BIN="$SDK/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        test -x "$NDK_BIN/aarch64-linux-android21-clang" || { echo "NDK clang missing"; exit 1; }
+
+        rm -rf "$RUNNER_TEMP/tinyasr"
+        git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$RUNNER_TEMP/tinyasr"
+        echo "tinyasr commit: $(git -C "$RUNNER_TEMP/tinyasr" rev-parse HEAD)"
+        (
+          cd "$RUNNER_TEMP/tinyasr"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android21-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android21-clang"
+          cargo build --release --features c-api --target aarch64-linux-android
+        )
+
+        mkdir -p app/src/main/cpp/prebuilt/arm64-v8a app/src/main/cpp/include app/src/main/assets/tinyasr
+        cp "$RUNNER_TEMP/tinyasr/target/aarch64-linux-android/release/libtinyasr.a" app/src/main/cpp/prebuilt/arm64-v8a/libtinyasr.a
+        cp "$RUNNER_TEMP/tinyasr/include/tinyasr.h" app/src/main/cpp/include/tinyasr.h
+        cp "$RUNNER_TEMP/tinyasr/LICENSE" app/src/main/assets/tinyasr/tinyasr_LICENSE.txt
+
+        curl -fSL --retry 3 --max-time 180 "https://huggingface.co/haohaa/shan-tinyasr/resolve/main/shn.tzf.gz" -o app/src/main/assets/tinyasr/shn.tzf.gz
+        curl -fSL --retry 3 --max-time 120 "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz" -o app/src/main/assets/tinyasr/silero_vad.onnx.gz
+        gzip -t app/src/main/assets/tinyasr/shn.tzf.gz app/src/main/assets/tinyasr/silero_vad.onnx.gz
+
+        cat > app/src/main/assets/tinyasr/THIRD_PARTY_NOTICES.txt << 'NOTICE'
+        SN Keyboard offline Shan STT includes:
+        - tinyasr runtime (https://github.com/dkaraush/tinyasr) - Apache License 2.0 (see tinyasr_LICENSE.txt)
+        - shan-tinyasr model (https://huggingface.co/haohaa/shan-tinyasr) - by HaoHaa
+        - Silero VAD model (https://huggingface.co/TelegramMessenger/TinyASR)
+        NOTICE
+        ls -lh app/src/main/cpp/prebuilt/arm64-v8a/libtinyasr.a app/src/main/assets/tinyasr/
     - name: Build Signed AAB
       run: ./gradlew :app:bundleRelease --no-daemon
 
