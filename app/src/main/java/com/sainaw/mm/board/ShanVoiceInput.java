@@ -13,9 +13,9 @@ import java.util.concurrent.RejectedExecutionException;
 
 final class ShanVoiceInput {
     private static final String TAG = "ShanVoiceInput";
-    // 1 = greedy (fastest); 0 = tinyasr default (beam width 4)
-    private static final int OFFLINE_BEAM = 1;
-    private static final long TRANSCRIBE_DEADLINE_MS = 45_000L;
+    // 0 = tinyasr default (beam width 4); 1 = greedy (fastest)
+    private static final int OFFLINE_BEAM = 0;
+    private static final long TRANSCRIBE_DEADLINE_MS = 60_000L;
 
     private static final int RATE = 16000;
     private static final int MAX_PCM_BYTES = RATE * 2 * 30;
@@ -181,7 +181,7 @@ final class ShanVoiceInput {
         long startTime = System.currentTimeMillis();
         long lastVoiceTime = startTime;
         boolean speechDetected = false;
-        final int maxSilenceAfterSpeechMs = 500;
+        final int maxSilenceAfterSpeechMs = 650;
         final int maxInitialSilenceMs = 4500;
 
         final float alpha = 0.967f;
@@ -206,7 +206,6 @@ final class ShanVoiceInput {
                         prevOutput = filtered;
 
                         int cleanSample = Math.max(-32768, Math.min(32767, Math.round(filtered)));
-                        if (Math.abs(cleanSample) < 90) cleanSample = 0;
                         chunk[idx] = (byte) (cleanSample & 0xFF);
                         chunk[idx + 1] = (byte) ((cleanSample >> 8) & 0xFF);
                         sumSquares += (double) cleanSample * cleanSample;

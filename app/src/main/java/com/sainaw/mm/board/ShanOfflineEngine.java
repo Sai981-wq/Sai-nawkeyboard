@@ -5,6 +5,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.os.Build;
+import android.os.Process;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -93,8 +94,16 @@ public final class ShanOfflineEngine {
         this.appContext = context.getApplicationContext();
         this.executor = Executors.newSingleThreadExecutor(new ThreadFactory() {
             @Override
-            public Thread newThread(Runnable r) {
-                Thread t = new Thread(r, "shan-tinyasr");
+            public Thread newThread(final Runnable r) {
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND);
+                        } catch (RuntimeException ignored) { }
+                        r.run();
+                    }
+                }, "shan-tinyasr");
                 t.setDaemon(true);
                 return t;
             }
